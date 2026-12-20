@@ -2,27 +2,28 @@ import type { Context } from "grammy";
 import { InlineKeyboard } from "grammy";
 import { listActiveReminders } from "../../services/reminder.service.js";
 import { env } from "../../config/env.js";
+import { escapeHtml } from "../../utils/sanitize.js";
+import { replyHtmlSafe, formatCommandError } from "../../utils/telegram.js";
+
+const MAX_DISPLAYED_REMINDERS = 10;
 
 export async function handleReminders(ctx: Context): Promise<void> {
   const { TELEGRAM_ALLOWED_USER_ID, USER_TIMEZONE } = env();
 
   try {
-    const reminders = await listActiveReminders(TELEGRAM_ALLOWED_USER_ID, 25);
+    const allReminders = await listActiveReminders(TELEGRAM_ALLOWED_USER_ID, 25);
 
-    if (reminders.length === 0) {
-      await ctx
-        .reply("📋 **No active reminders.** All caught up, Boss!", {
-          parse_mode: "Markdown",
-        })
-        .catch(async () => {
-          await ctx.reply("📋 No active reminders. All caught up, Boss!");
-        });
+    if (allReminders.length === 0) {
+      await replyHtmlSafe(ctx, "📋 <b>No active reminders.</b> All caught up, Boss!");
       return;
     }
 
-    await ctx.reply(`📋 **Active Reminders (${reminders.length})**:`, {
-      parse_mode: "Markdown",
-    });
+    const reminders = allReminders.slice(0, MAX_DISPLAYED_REMINDERS);
+    const extraNote =
+      allReminders.length > reminders.length
+        ? ` (showing first ${reminders.length} of ${allReminders.length})`
+        : "";
+    await replyHtmlSafe(ctx, `📋 <b>Active Reminders (${allReminders.length})${extraNote}:</b>`);
 
     for (const reminder of reminders) {
       const timeStr = new Date(reminder.trigger_at).toLocaleString("en-IN", {
@@ -38,24 +39,13 @@ export async function handleReminders(ctx: Context): Promise<void> {
 
       const recurringBadge = reminder.is_recurring ? " 🔁" : "";
 
-      await ctx
-        .reply(
-          `• **${reminder.message}**${recurringBadge}\n  📅 Scheduled for: \`${timeStr}\``,
-          {
-            parse_mode: "Markdown",
-            reply_markup: keyboard,
-          }
-        )
-        .catch(async () => {
-          await ctx.reply(
-            `• ${reminder.message}${recurringBadge}\n  Scheduled for: ${timeStr}`,
-            { reply_markup: keyboard }
-          );
-        });
+      await replyHtmlSafe(
+        ctx,
+        `• <b>${escapeHtml(reminder.message)}</b>${recurringBadge}\n  📅 Scheduled for: <code>${escapeHtml(timeStr)}</code>`,
+        { reply_markup: keyboard }
+      );
     }
   } catch (error) {
-    await ctx.reply(
-      `⚠️ Failed to load reminders: ${error instanceof Error ? error.message : "Unknown error"}`
-    );
+    await replyHtmlSafe(ctx, formatCommandError("Failed to load reminders", error));
   }
 }

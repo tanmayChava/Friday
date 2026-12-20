@@ -1,5 +1,4 @@
-import { env } from "../config/env.js";
-import { redactSecrets } from "../utils/sanitize.js";
+import { escapeHtml, redactSecrets } from "../utils/sanitize.js";
 
 export type CriticalAlertType =
   | "embedding_failure"
@@ -15,6 +14,7 @@ export interface AlertDispatcher {
 let _alertDispatcher: AlertDispatcher | null = null;
 const _lastAlertTimestamps = new Map<CriticalAlertType, number>();
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+const MAX_ALERT_LENGTH = 3900;
 
 export function setAlertDispatcher(dispatcher: AlertDispatcher | null): void {
   _alertDispatcher = dispatcher;
@@ -25,8 +25,9 @@ export function resetAlertRateLimits(): void {
 }
 
 /**
- * Dispatches a rate-limited critical alert to the owner via Telegram.
- * Automatically sanitizes all error messages and context objects to prevent secret leakage.
+ * Dispatches a rate-limited critical alert to the owner via Telegram (HTML formatted).
+ * Automatically sanitizes and escapes all error messages and context objects to prevent
+ * secret leakage and Telegram parse errors.
  */
 export async function sendCriticalAlert(
   type: CriticalAlertType,
@@ -43,10 +44,13 @@ export async function sendCriticalAlert(
   }
 
   const rawErrorMessage = error instanceof Error ? error.message : String(error);
-  const errorMessage = redactSecrets(rawErrorMessage);
-  const rawContextStr = details ? `\n\nContext:\n\`\`\`json\n${JSON.stringify(details, null, 2)}\n\`\`\`` : "";
-  const contextStr = redactSecrets(rawContextStr);
-  const alertText = `🚨 **CRITICAL ALERT: ${type}**\n\n${errorMessage}${contextStr}`;
+  const errorMessage = redactSecrets(rawErrorMessage).slice(0, 1500);
+  const rawContext = details ? redactSecrets(JSON.stringify(details, null, 2)).slice(0, 1500) : "";
+  const contextHtml = rawContext ? `\n\nContext:\n<pre>${escapeHtml(rawContext)}</pre>` : "";
+  const alertText = `🚨 <b>CRITICAL ALERT: ${escapeHtml(type)}</b>\n\n${escapeHtml(errorMessage)}${contextHtml}`.slice(
+    0,
+    MAX_ALERT_LENGTH
+  );
 
   console.error(`[alert:${type}]`, errorMessage, details ? redactSecrets(JSON.stringify(details)) : "");
 

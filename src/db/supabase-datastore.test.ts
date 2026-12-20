@@ -104,10 +104,11 @@ describe("SupabaseDataStore - getOrCreateConversation", () => {
       }),
     };
 
-    // Recovery query to fetch the currently active conversation
+    // Recovery query to fetch the currently active conversation within 24h
     const mockRecoveryBuilder: any = {
       select: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(),
+      gte: vi.fn().mockReturnThis(),
       order: vi.fn().mockReturnThis(),
       limit: vi.fn().mockReturnThis(),
       maybeSingle: vi.fn().mockResolvedValue({ data: { id: activeConvId }, error: null }),

@@ -102,7 +102,7 @@ describe("handleMemories command", () => {
     expect(replies[0].text).toContain("Kubernetes");
   });
 
-  it("escapes underscores in memory tags such as user_note so Legacy Markdown does not fail", async () => {
+  it("formats memory tags such as user_note cleanly in HTML parse mode", async () => {
     await store.storeMemory(userId, "Note with tag", ["user_note"], 3, null);
 
     const replies: Array<{ text: string; options?: any }> = [];
@@ -116,7 +116,7 @@ describe("handleMemories command", () => {
 
     await handleMemories(ctx);
     expect(replies.length).toBe(2);
-    expect(replies[1].text).toContain("user\\_note");
-    expect(replies[1].options?.parse_mode).toBe("Markdown");
+    expect(replies[1].text).toContain("user_note");
+    expect(replies[1].options?.parse_mode).toBe("HTML");
   });
 });

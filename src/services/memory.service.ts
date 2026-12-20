@@ -3,12 +3,15 @@ import { env } from "../config/env.js";
 import type { DataStore } from "../db/datastore.js";
 import { getDataStore } from "../db/datastore-provider.js";
 import type { Memory } from "../db/schema.js";
-import { getModel } from "./model.service.js";
+import { getModel, getFallbackChain, isRetriableModelError } from "./model.service.js";
 import { sendCriticalAlert } from "./alert.service.js";
 import { checkAndIncrementUsage } from "./cost-tracker.service.js";
+import { redactSecrets } from "../utils/sanitize.js";
 
 export const EMBEDDING_MODEL = "gemini-embedding-2";
 const SUPERSEDE_THRESHOLD = 0.85;
+const EMBEDDING_TIMEOUT_MS = 12_000;
+const CONTRADICTION_TIMEOUT_MS = 12_000;
 
 /**
  * Verifies whether a new memory fact contradicts, replaces, or invalidates an existing memory fact.
@@ -28,14 +31,7 @@ export async function checkMemoryContradiction(
     return false;
   }
 
-  try {
-    const usageCheck = await checkAndIncrementUsage("llm");
-    if (!usageCheck.allowed) {
-      return false;
-    }
-
-    const activeModel = model ?? getModel();
-    const prompt = `Determine if the NEW statement contradicts, invalidates, or replaces the EXISTING statement.
+  const prompt = `Determine if the NEW statement contradicts, invalidates, or replaces the EXISTING statement.
 Existing: "${existingFact}"
 New: "${newFact}"
 
@@ -43,15 +39,37 @@ Respond with CONTRADICT if the new statement replaces, invalidates, or directly 
 Respond with COMPATIBLE if both statements can be simultaneously true or are complementary preferences/details (e.g. "User likes coffee" and "User likes tea").
 Respond with ONLY: CONTRADICT or COMPATIBLE.`;
 
-    const result = await generateText({
-      model: activeModel,
-      prompt,
-      maxSteps: 1,
-    });
-    return result.text.trim().toUpperCase().includes("CONTRADICT");
-  } catch {
-    return false;
+  const candidates: LanguageModel[] = model
+    ? [model]
+    : [getModel(), ...getFallbackChain().map((f) => f.model)];
+
+  for (const activeModel of candidates) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("Contradiction check timed out")), CONTRADICTION_TIMEOUT_MS);
+    try {
+      const usageCheck = await checkAndIncrementUsage("llm");
+      if (!usageCheck.allowed) {
+        return false;
+      }
+
+      const result = await generateText({
+        model: activeModel,
+        prompt,
+        maxSteps: 1,
+        abortSignal: controller.signal,
+      });
+      return result.text.trim().toUpperCase().includes("CONTRADICT");
+    } catch (err) {
+      if (!model && isRetriableModelError(err)) {
+        continue;
+      }
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+
+  return false;
 }
 
 /**
@@ -65,6 +83,11 @@ export async function generateEmbedding(text: string): Promise<number[]> {
   if (GEMINI_API_KEY === "mock_gemini_key" && !isExplicitlyMocked) {
     return new Array(768).fill(0.01);
   }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => {
+    controller.abort(new Error(`Embedding API timed out after ${EMBEDDING_TIMEOUT_MS / 1000}s`));
+  }, EMBEDDING_TIMEOUT_MS);
 
   try {
     const response = await fetch(
@@ -80,12 +103,13 @@ export async function generateEmbedding(text: string): Promise<number[]> {
           content: { parts: [{ text }] },
           outputDimensionality: 768,
         }),
+        signal: controller.signal,
       }
     );
 
     if (!response.ok) {
       const errorDetails = await response.text().catch(() => "");
-      const safeDetails = GEMINI_API_KEY ? errorDetails.replaceAll(GEMINI_API_KEY, "[REDACTED]") : errorDetails;
+      const safeDetails = redactSecrets(errorDetails);
       throw new Error(
         `Embedding API error (${response.status} ${response.statusText}): ${safeDetails}`
       );
@@ -108,19 +132,15 @@ export async function generateEmbedding(text: string): Promise<number[]> {
 
     return data.embedding.values;
   } catch (err) {
-    if (GEMINI_API_KEY) {
-      if (err instanceof Error) {
-        if (err.message.includes(GEMINI_API_KEY)) {
-          err.message = err.message.replaceAll(GEMINI_API_KEY, "[REDACTED]");
-        }
-        if (err.stack && err.stack.includes(GEMINI_API_KEY)) {
-          err.stack = err.stack.replaceAll(GEMINI_API_KEY, "[REDACTED]");
-        }
-      } else if (typeof err === "string" && err.includes(GEMINI_API_KEY)) {
-        throw new Error(err.replaceAll(GEMINI_API_KEY, "[REDACTED]"));
-      }
+    if (err instanceof Error) {
+      err.message = redactSecrets(err.message);
+      if (err.stack) err.stack = redactSecrets(err.stack);
+    } else if (typeof err === "string") {
+      throw new Error(redactSecrets(err));
     }
     throw err;
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
@@ -149,10 +169,12 @@ export async function rememberAction(
   }
 
   // Conflict detection and superseding (ADR-0004 + AUDIT-006)
+  // Cap parallel contradiction checks at 1 for automated system compaction to protect daily quota
+  const maxConflictChecks = source === "system" ? 1 : 3;
   const supersededIds: string[] = [];
   if (embedding) {
     try {
-      const candidates = await store.matchMemories(userId, embedding, SUPERSEDE_THRESHOLD, 3);
+      const candidates = await store.matchMemories(userId, embedding, SUPERSEDE_THRESHOLD, maxConflictChecks);
       if (candidates.length > 0) {
         const checks = await Promise.all(
           candidates.map(async (candidate) => ({
@@ -177,7 +199,11 @@ export async function rememberAction(
   const memory = await store.storeMemory(userId, trimmed, tags, importance, embedding, source);
 
   if (supersededIds.length > 0 && memory) {
-    await store.markMemoriesSuperseded(supersededIds, memory.id);
+    try {
+      await store.markMemoriesSuperseded(supersededIds, memory.id);
+    } catch (err) {
+      console.error("[actions:memory] Failed to supersede old memories after insert:", err);
+    }
   }
 
   return memory;
@@ -192,7 +218,7 @@ export async function recallMemoriesAction(
   const trimmed = query.trim();
   if (!trimmed) return [];
 
-  // Try semantic search first
+  // Try semantic search first; alert and rethrow on embedding failure so callers can choose fallback strategy
   let matches: Memory[] = [];
   try {
     const embedding = await generateEmbedding(trimmed);
@@ -202,11 +228,11 @@ export async function recallMemoriesAction(
     }
   } catch (err) {
     console.error("[actions:memory] CRITICAL: Embedding failure during recall:", err);
-    await sendCriticalAlert("embedding_failure", err, { action: "recallMemoriesAction", query: trimmed });
+    await sendCriticalAlert("embedding_failure", err, { action: "recallMemoriesAction", query: trimmed.slice(0, 100) });
     throw new Error(`Embedding recall failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // Fallback to keyword search only when semantic search succeeded but found 0 matches
+  // Fallback to keyword search when semantic search succeeded but found 0 matches
   return store.searchMemoriesKeyword(userId, trimmed, limit);
 }
 
@@ -236,7 +262,7 @@ export async function listMemories(limit = 20): Promise<Memory[]> {
 
 export async function deleteMemory(memoryId: string): Promise<void> {
   const store = getDataStore();
-  return store.deleteMemory(memoryId);
+  return store.deleteMemory(memoryId, env().TELEGRAM_ALLOWED_USER_ID);
 }
 
 export async function buildMemoryContext(

@@ -18,11 +18,12 @@ import {
 import { maybeAutoTitleSession } from "./session.service.js";
 import { logger } from "../utils/logger.js";
 import { sendCriticalAlert } from "./alert.service.js";
-import { checkAndIncrementUsage, recordUsage } from "./cost-tracker.service.js";
+import { checkAndIncrementUsage } from "./cost-tracker.service.js";
 import type { NotificationDispatcher, ProactiveScheduler } from "./scheduler.service.js";
 
-const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_TIMEOUT_MS = 48_000;
 const DEFAULT_MAX_STEPS = 10;
+const TRIVIAL_GREETING_RE = /^(hi|hey|hello|yo|ok|okay|thanks|thank you|thx|gm|gn|bye|cool|nice|got it)[!.?\s]*$/i;
 
 export { getModel, resolveGeminiModel, getFallbackChain, isRetriableModelError, type FallbackModelDescriptor };
 
@@ -115,6 +116,9 @@ export class AssistantEngine {
     })();
 
     const memoryPromise = (async (): Promise<string> => {
+      if (TRIVIAL_GREETING_RE.test(userMessage.trim())) {
+        return "";
+      }
       try {
         const memories = await recallMemoriesAction(
           userMessage,
@@ -127,7 +131,15 @@ export class AssistantEngine {
           return `## Relevant memories about the user:\n${lines}`;
         }
       } catch (err) {
-        console.warn("[engine] Memory grounding failed:", err);
+        console.warn("[engine] Memory grounding failed; trying keyword fallback:", err);
+        try {
+          const fallbackMemories = await this.store.searchMemoriesKeyword(ownerId, userMessage, 5);
+          if (fallbackMemories.length > 0) {
+            return `## Relevant memories about the user:\n${formatMemoryLines(fallbackMemories)}`;
+          }
+        } catch (kwErr) {
+          console.warn("[engine] Keyword memory fallback also failed:", kwErr);
+        }
       }
       return "";
     })();
@@ -185,22 +197,31 @@ export class AssistantEngine {
       turnState,
     });
 
-    // 7. Generation executor with cancelable timeout controller
+    // 7. Generation executor with shared turn-level timeout budget
+    const turnDeadline = Date.now() + this.timeoutMs;
     let llmCallAttempt = 0;
     const runGeneration = async (
       modelToUse: LanguageModel,
       toolsToUse: any = scopedTools
     ): Promise<{ text: string; tokensUsed?: number }> => {
+      const remainingMs = turnDeadline - Date.now();
+      if (remainingMs <= 1_000) {
+        throw new Error(`LLM turn budget timed out after ${this.timeoutMs / 1000}s`);
+      }
+
       if (llmCallAttempt > 0) {
         // Retry / failover invocation uses an additional LLM request beyond the initial turn quota check
-        await recordUsage("llm", 1);
+        const retryUsage = await checkAndIncrementUsage("llm");
+        if (!retryUsage.allowed) {
+          throw new Error(retryUsage.error ?? "Daily LLM call limit reached during retry.");
+        }
       }
       llmCallAttempt++;
 
       const abortController = new AbortController();
       const timeoutId = setTimeout(() => {
-        abortController.abort(new Error(`LLM response timed out after ${this.timeoutMs / 1000}s`));
-      }, this.timeoutMs);
+        abortController.abort(new Error(`LLM response timed out after ${Math.round(remainingMs / 1000)}s`));
+      }, remainingMs);
 
       let stepIndex = 0;
       try {
@@ -216,8 +237,14 @@ export class AssistantEngine {
           abortSignal: abortController.signal,
           onStepFinish: (step) => {
             if (stepIndex > 0) {
-              // Each additional tool-loop step executes another LLM call
-              void recordUsage("llm", 1);
+              // Enforce daily cap across multi-step tool loops
+              void checkAndIncrementUsage("llm").then((stepUsage) => {
+                if (!stepUsage.allowed) {
+                  abortController.abort(
+                    new Error(stepUsage.error ?? "Daily LLM call limit reached during tool loop.")
+                  );
+                }
+              });
             }
             stepIndex++;
             if (step.toolCalls && step.toolCalls.length > 0) {
@@ -242,12 +269,24 @@ export class AssistantEngine {
     };
 
     let responseText = "";
+    let dbResponseText = "";
     let tokensUsed: number | undefined;
     const startTime = Date.now();
     const primaryProvider = this.hasInjectedModel
       ? env().DEFAULT_LLM_PROVIDER
       : getEffectiveProvider();
-    const primaryModelName = getConfiguredModelName(primaryProvider);
+    const primaryModelName = this.hasInjectedModel
+      ? primaryProvider === "groq"
+        ? env().GROQ_MODEL || "llama-3.3-70b-versatile"
+        : primaryProvider === "openai"
+          ? env().OPENAI_MODEL || "gpt-4o"
+          : resolveGeminiModel(env().GEMINI_MODEL)
+      : getConfiguredModelName(primaryProvider);
+
+    const isGroqSchemaError = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err);
+      return /tool|schema|function|json_validate|validation|invalid.*parameter/i.test(msg);
+    };
 
     const runWithGroqSchemaRetry = async (
       modelToUse: LanguageModel,
@@ -260,7 +299,7 @@ export class AssistantEngine {
       try {
         return await runGeneration(modelToUse);
       } catch (groqErr) {
-        if (isRetriableModelError(groqErr)) {
+        if (isRetriableModelError(groqErr) || !isGroqSchemaError(groqErr)) {
           throw groqErr;
         }
         logger.warn("groq_retry_with_simpler_schema", {
@@ -282,6 +321,7 @@ export class AssistantEngine {
     try {
       const res = await runWithGroqSchemaRetry(this.model, primaryProvider, primaryModelName);
       responseText = res.text;
+      dbResponseText = res.text;
       tokensUsed = res.tokensUsed;
       logger.info("llm_request_completed", {
         provider: primaryProvider,
@@ -303,6 +343,12 @@ export class AssistantEngine {
         let lastErr = primaryErr;
 
         for (const fallback of this.fallbacks) {
+          if (turnDeadline - Date.now() <= 1_000) {
+            logger.warn("model_failover_budget_exhausted", {
+              skippedProvider: fallback.provider,
+            });
+            break;
+          }
           const fallbackStart = Date.now();
           try {
             logger.info("model_fallback_attempt", {
@@ -316,6 +362,8 @@ export class AssistantEngine {
               fallback.modelName
             );
 
+            // Keep user-facing fallback notice while persisting clean reply in conversation history
+            dbResponseText = res.text;
             responseText = `${res.text}\n\n_(⚡ Served via ${fallback.provider} fallback)_`;
             tokensUsed = res.tokensUsed;
             failoverSucceeded = true;
@@ -355,16 +403,18 @@ export class AssistantEngine {
           model: primaryModelName,
           error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
         });
-        await sendCriticalAlert("all_models_down", primaryErr, {
-          provider: primaryProvider,
-          model: primaryModelName,
-        });
+        if (this.fallbacks.length === 0 && isRetriableModelError(primaryErr)) {
+          await sendCriticalAlert("all_models_down", primaryErr, {
+            provider: primaryProvider,
+            model: primaryModelName,
+          });
+        }
         throw primaryErr;
       }
     }
 
-    // 8. Persist assistant response with token metrics
-    await this.store.saveMessage(conversationId, "assistant", responseText, {
+    // 8. Persist clean assistant response (without fallback badge) with token metrics
+    await this.store.saveMessage(conversationId, "assistant", dbResponseText || responseText, {
       tokensUsed,
     });
 

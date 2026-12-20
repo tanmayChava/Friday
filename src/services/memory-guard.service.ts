@@ -14,6 +14,7 @@ export interface PendingMemory {
 }
 
 export const PENDING_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_PENDING_MEMORIES = 200;
 
 const _pendingMemories = new Map<string, PendingMemory>();
 const _inFlightConfirmations = new Set<string>();
@@ -31,6 +32,11 @@ function pruneExpiredMemories(): void {
 export function registerPendingMemory(pending: PendingMemory): void {
   pruneExpiredMemories();
   _pendingMemories.set(pending.id, pending);
+  while (_pendingMemories.size > MAX_PENDING_MEMORIES) {
+    const oldestKey = _pendingMemories.keys().next().value;
+    if (oldestKey === undefined) break;
+    _pendingMemories.delete(oldestKey);
+  }
 }
 
 export function getPendingMemory(id: string): PendingMemory | undefined {

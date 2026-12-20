@@ -15,6 +15,7 @@ import {
 } from "../actions/actions.js";
 import { getScheduler, type ProactiveScheduler } from "../services/scheduler.service.js";
 import { registerPendingMemory } from "../services/memory-guard.service.js";
+import { escapeHtml } from "../utils/sanitize.js";
 
 // ─── Shared Schemas ──────────────────────────────────────────────────────────
 
@@ -40,6 +41,8 @@ export const webSearchStandardParams = z.object({
 
 export const webSearchSimplifiedParams = z.object({
   query: z.string().describe("The search query to look up"),
+  topic: z.enum(["general", "news"]).optional().describe("Use 'news' for current events"),
+  days: z.number().optional().describe("Days back to search (e.g. 1 for today)"),
 });
 
 export const storeMemoryStandardParams = z.object({
@@ -62,6 +65,8 @@ export const storeMemoryStandardParams = z.object({
 
 export const storeMemorySimplifiedParams = z.object({
   content: z.string().describe("The fact or information to remember"),
+  tags: z.array(z.string()).optional().describe("Optional tags"),
+  importance: z.number().optional().describe("Importance 1-5"),
 });
 
 export const recallMemoryStandardParams = z.object({
@@ -98,6 +103,8 @@ export const createReminderStandardParams = z.object({
 export const createReminderSimplifiedParams = z.object({
   message: z.string().describe("Reminder message text"),
   trigger_at: z.string().describe("ISO datetime string"),
+  is_recurring: z.boolean().optional().describe("Whether recurring"),
+  cron_expression: z.string().optional().describe("Optional cron schedule"),
 });
 
 export const setBriefingTimeParams = z.object({
@@ -154,6 +161,8 @@ async function handleGuardedStoreMemory(
   store: DataStore,
   dispatcher?: { sendMessage(chatId: number, text: string, options?: any): Promise<void> }
 ) {
+  // Yield one microtask so a parallel web_search tool call in the same batch sets usedWebSearch first
+  await Promise.resolve();
   if (turnState.usedWebSearch) {
     const pendingId = crypto.randomUUID();
     registerPendingMemory({
@@ -170,8 +179,9 @@ async function handleGuardedStoreMemory(
     if (dispatcher) {
       await dispatcher.sendMessage(
         targetChatId,
-        `⚠️ **Memory Poisoning Guard: Confirmation Required**\n\nA web search occurred during this turn, and the assistant attempted to save a memory derived from web content:\n\n> "${content}"\n\nDo you want to permanently store this memory?`,
+        `⚠️ <b>Memory Poisoning Guard: Confirmation Required</b>\n\nA web search occurred during this turn, and the assistant attempted to save a memory derived from web content:\n\n<blockquote>"${escapeHtml(content)}"</blockquote>\n\nDo you want to permanently store this memory?`,
         {
+          parseMode: "HTML",
           buttons: [
             { text: "✅ Save Memory", data: `confirm_mem:${pendingId}` },
             { text: "❌ Reject", data: `reject_mem:${pendingId}` },
@@ -267,6 +277,12 @@ function buildStandardTools(context?: ToolContext) {
       "Use when the user asks to be reminded about something.",
     parameters: createReminderStandardParams,
     execute: async ({ message, trigger_at, is_recurring, cron_expression }) => {
+      const parsedTrigger = new Date(trigger_at);
+      if (!isNaN(parsedTrigger.getTime()) && parsedTrigger.getTime() < Date.now() - 60_000) {
+        throw new Error(
+          `Reminder trigger_at ("${trigger_at}") is in the past. Please provide a future ISO datetime.`
+        );
+      }
       const data = await createReminderAction(
         {
           userId: targetUserId,
@@ -321,16 +337,21 @@ function buildStandardTools(context?: ToolContext) {
     parameters: setBriefingTimeParams,
     execute: async ({ time }) => {
       const result = await updateBriefingTimeAction(time, targetUserId, store);
+      let cronRescheduled = false;
       try {
         (context?.scheduler ?? getScheduler()).scheduleBriefingCron(result.time);
-      } catch {
-        // In isolated environments or test runners where scheduler is not initialized
+        cronRescheduled = true;
+      } catch (err) {
+        console.warn("[tools:set_briefing_time] Failed to reschedule briefing cron:", err);
       }
       return {
         success: true,
+        cron_rescheduled: cronRescheduled,
         new_briefing_time: result.time,
         timezone: env().USER_TIMEZONE,
-        message: `Daily morning briefing time successfully updated to ${result.time} (${env().USER_TIMEZONE}).`,
+        message: cronRescheduled
+          ? `Daily morning briefing time successfully updated to ${result.time} (${env().USER_TIMEZONE}).`
+          : `Daily morning briefing time saved as ${result.time} (${env().USER_TIMEZONE}), but live cron reschedule failed — restart may be required.`,
       };
     },
   });
@@ -420,9 +441,14 @@ export function createSimplifiedTools(context?: ToolContext) {
     create_reminder: tool({
       description: "Create a reminder with message and ISO trigger datetime.",
       parameters: createReminderSimplifiedParams,
-      execute: async ({ message, trigger_at }) => {
+      execute: async ({ message, trigger_at, is_recurring, cron_expression }) => {
         return tools.create_reminder.execute(
-          { message, trigger_at, is_recurring: false, cron_expression: undefined },
+          {
+            message,
+            trigger_at,
+            is_recurring: Boolean(is_recurring || cron_expression),
+            cron_expression,
+          },
           { toolCallId: "sim_cr", messages: [] }
         );
       },
@@ -442,9 +468,9 @@ export function createSimplifiedTools(context?: ToolContext) {
     web_search: tool({
       description: "Search web for current news or facts.",
       parameters: webSearchSimplifiedParams,
-      execute: async ({ query }) => {
+      execute: async ({ query, topic, days }) => {
         return tools.web_search.execute(
-          { query, topic: "general", max_results: 5 },
+          { query, topic: topic ?? "general", days, max_results: 5 },
           { toolCallId: "sim_ws", messages: [] }
         );
       },
@@ -452,9 +478,9 @@ export function createSimplifiedTools(context?: ToolContext) {
     store_memory: tool({
       description: "Save a fact about the user.",
       parameters: storeMemorySimplifiedParams,
-      execute: async ({ content }) => {
+      execute: async ({ content, tags, importance }) => {
         return tools.store_memory.execute(
-          { content, tags: [], importance: 3 },
+          { content, tags: tags ?? [], importance: Math.min(5, Math.max(1, importance ?? 3)) },
           { toolCallId: "sim_sm", messages: [] }
         );
       },
@@ -472,6 +498,9 @@ export function createSimplifiedTools(context?: ToolContext) {
           memories: res.memories.map((m: any) => ({
             content: m.content,
             source: m.source ?? "user",
+            tags: m.tags,
+            importance: m.importance,
+            date: m.date,
           })),
         };
       },

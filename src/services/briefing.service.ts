@@ -218,14 +218,14 @@ export function isLowQualityTitle(title: string, url?: string): boolean {
   const coreHeadline = trimmed.replace(/\s+[-|]\s+[^|-]+$/, "").trim();
   if (coreHeadline.split(/\s+/).length < 4) return true;
 
-  // Video / audio / podcast in title
-  if (/\b(video|watch:|podcast|episode|listen:)\b/i.test(trimmed)) return true;
+  // Video / audio / podcast formats (avoid dropping legitimate news containing "video model" or "speech")
+  if (/(?:\b(?:video|watch|listen):|\b(?:podcast|episode)\b)/i.test(trimmed)) return true;
 
   // Live blogs & live coverage
   if (/\b(live\s*updates?|live\s*blog|live\s*coverage)\b/i.test(trimmed)) return true;
 
-  // Institutional statements, speeches, press releases
-  if (/\b(statement|speech|press\s*release|imfc\s*statement)\b/i.test(trimmed)) return true;
+  // Formal press releases & official statements
+  if (/\b(official\s+statement|press\s*release|imfc\s*statement)\b/i.test(trimmed)) return true;
 
   // Newsletters & UPSC study digests
   if (/\b(newsletter|upsc\s*digest|study\s*digest)\b/i.test(trimmed)) return true;
@@ -242,7 +242,7 @@ export function isLowQualityTitle(title: string, url?: string): boolean {
     }
     if (/(?:^|\/)(?:videos?|watch|podcasts?)(?:\/|$)/.test(urlPath)) return true;
     if (/\b(liveblog|live-updates?|live-news|live-coverage)\b/.test(cleanUrl)) return true;
-    if (/\b(statements?|speeches|press-releases?)\b/.test(cleanUrl)) return true;
+    if (/(?:^|\/)(?:press-releases?)(?:\/|$)/.test(urlPath)) return true;
     if (/\b(newsletters?|upsc-)\b/.test(cleanUrl)) return true;
 
     const cleanPath = urlPath.replace(/\/+$/, "");
@@ -264,7 +264,7 @@ export function extractSourceFromUrl(url: string): string {
     const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
     if (KNOWN_OUTLET_NAMES[host]) return KNOWN_OUTLET_NAMES[host];
     for (const [domain, name] of Object.entries(KNOWN_OUTLET_NAMES)) {
-      if (host.endsWith(domain)) return name;
+      if (host === domain || host.endsWith(`.${domain}`)) return name;
     }
     const mainPart = host.split(".")[0];
     return mainPart.charAt(0).toUpperCase() + mainPart.slice(1);
@@ -320,7 +320,7 @@ const TRAILING_STOPWORDS = new Set([
 export function buildWhyItMatters(content?: string, headline?: string): string {
   if (!content || !content.trim()) return "";
   let text = content.replace(/[\r\n]+/g, " ").trim();
-  text = text.replace(/^(published on|updated on|by|photo:).*?[:–-]\s*/i, "");
+  text = text.replace(/^(?:(?:published on|updated on|photo:)\s*[^.!?\n]{0,60}[:–—-]\s*|by\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}\s*[:–—]\s*)/i, "");
 
   // Strip pipe-delimited markdown table runs (e.g. "| Date | Region | ... | ---|")
   text = text.replace(/(?:\|[^|]*){2,}\|/g, " ").replace(/\|/g, " ");
@@ -333,7 +333,7 @@ export function buildWhyItMatters(content?: string, headline?: string): string {
 
   // Strip common CMS navigation, editorial notices, app promos, and subscription prompts
   text = text.replace(
-    /(?:skip to (?:content|main)|open mike|written by:\s*notices|categories:\s*open mike|become a member|subscribe to your choice|sign up for free|for the best experience use[^.]*(?:app|smartphone)|short\s*\/\s*\d{1,2}:\d{2}\s*(?:am|pm)\s+on\s+[^.]*?)[^.]*[.?!]?/gi,
+    /(?:skip to (?:content|main)[^.]*[.?!]?|categories:\s*open mike[^.]*[.?!]?|written by:\s*notices[^.]*[.?!]?|become a member[^.]*[.?!]?|subscribe to your choice[^.]*[.?!]?|sign up for free[^.]*[.?!]?|for the best experience use[^.]*(?:app|smartphone)[.?!]?|short\s*\/\s*\d{1,2}:\d{2}\s*(?:am|pm)\s+on\s+[^.]*[.?!]?|#\s*open mike\b[^.]*[.?!]?)/gi,
     ""
   );
 
@@ -429,22 +429,45 @@ export function extractAnalysisAndAuthor(
   return { isAnalysis: true, label: `[Analysis] ` };
 }
 
-const istDateFormatter = new Intl.DateTimeFormat("en-GB", {
-  timeZone: "Asia/Kolkata",
-  day: "numeric",
-  month: "short",
-  year: "numeric",
-});
+const TAVILY_BRIEFING_TIMEOUT_MS = 15_000;
+const _tzDateFormatters = new Map<string, Intl.DateTimeFormat>();
+const _tzTimeFormatters = new Map<string, Intl.DateTimeFormat>();
 
-const istTimeFormatter = new Intl.DateTimeFormat("en-US", {
-  timeZone: "Asia/Kolkata",
-  hour: "2-digit",
-  minute: "2-digit",
-  hour12: true,
-});
+function getTzFormatters(timezone: string): {
+  dateFmt: Intl.DateTimeFormat;
+  timeFmt: Intl.DateTimeFormat;
+} {
+  let dateFmt = _tzDateFormatters.get(timezone);
+  let timeFmt = _tzTimeFormatters.get(timezone);
+  if (!dateFmt || !timeFmt) {
+    dateFmt = new Intl.DateTimeFormat("en-GB", {
+      timeZone: timezone,
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+    });
+    timeFmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true,
+    });
+    if (_tzDateFormatters.size >= 32) {
+      const oldest = _tzDateFormatters.keys().next().value;
+      if (oldest !== undefined) {
+        _tzDateFormatters.delete(oldest);
+        _tzTimeFormatters.delete(oldest);
+      }
+    }
+    _tzDateFormatters.set(timezone, dateFmt);
+    _tzTimeFormatters.set(timezone, timeFmt);
+  }
+  return { dateFmt, timeFmt };
+}
 
-export function formatToIST(
+export function formatToOwnerTime(
   dateStr?: string | null,
+  timezone = "Asia/Kolkata",
   options?: { compact?: boolean }
 ): { formatted: string; isOlderThan24h: boolean } {
   if (!dateStr) return { formatted: "", isOlderThan24h: false };
@@ -453,24 +476,41 @@ export function formatToIST(
 
   const isOlderThan24h = Date.now() - date.getTime() > 24 * 3600 * 1000;
 
+  let safeTz = timezone || "Asia/Kolkata";
+  let formatters: { dateFmt: Intl.DateTimeFormat; timeFmt: Intl.DateTimeFormat };
+  try {
+    formatters = getTzFormatters(safeTz);
+  } catch {
+    safeTz = "Asia/Kolkata";
+    formatters = getTzFormatters(safeTz);
+  }
+
   let day = "";
   let month = "";
   let year = "";
-  for (const part of istDateFormatter.formatToParts(date)) {
+  for (const part of formatters.dateFmt.formatToParts(date)) {
     if (part.type === "day") day = part.value;
     else if (part.type === "month") month = part.value;
     else if (part.type === "year") year = part.value;
   }
-  const time = istTimeFormatter.format(date);
+  const time = formatters.timeFmt.format(date);
+  const tzLabel = safeTz === "Asia/Kolkata" ? "IST" : safeTz;
 
   const formatted = options?.compact
     ? `${day} ${month}, ${time}`
-    : `${day} ${month} ${year}, ${time} IST`;
+    : `${day} ${month} ${year}, ${time} ${tzLabel}`;
 
   return {
     formatted,
     isOlderThan24h,
   };
+}
+
+export function formatToIST(
+  dateStr?: string | null,
+  options?: { compact?: boolean }
+): { formatted: string; isOlderThan24h: boolean } {
+  return formatToOwnerTime(dateStr, "Asia/Kolkata", options);
 }
 
 const HEADLINE_STOPWORDS = new Set([
@@ -551,21 +591,25 @@ export interface ProcessedStory {
   score: number;
 }
 
-export async function queryTavilyCategory(
+interface TavilyQueryOutcome {
+  results: TavilyRawResult[];
+  status: "ok" | "quota_exceeded" | "error";
+}
+
+async function queryTavilyCategoryWithStatus(
   apiKey: string,
   query: string,
   days: number,
   includeDomains?: string[]
-): Promise<TavilyRawResult[]> {
+): Promise<TavilyQueryOutcome> {
   try {
     const usageCheck = await checkAndIncrementUsage("tavily");
     if (!usageCheck.allowed) {
       console.warn("[scheduler:briefing] Daily Tavily call cap reached. Skipping category search:", usageCheck.error);
-      return [];
+      return { results: [], status: "quota_exceeded" };
     }
 
     const payload: Record<string, any> = {
-      api_key: apiKey,
       query,
       topic: "news",
       days,
@@ -580,20 +624,31 @@ export async function queryTavilyCategory(
       payload.include_domains = includeDomains;
     }
 
-    const response = await fetch("https://api.tavily.com/search", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify(payload),
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error(`Tavily briefing query timed out after ${TAVILY_BRIEFING_TIMEOUT_MS / 1000}s`));
+    }, TAVILY_BRIEFING_TIMEOUT_MS);
+
+    let response: Response;
+    try {
+      response = await fetch("https://api.tavily.com/search", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
 
     if (!response.ok) {
       console.warn(
         `[scheduler:briefing] Tavily search responded with status ${response.status} ${response.statusText}`
       );
-      return [];
+      return { results: [], status: "error" };
     }
 
     let data: any;
@@ -601,28 +656,41 @@ export async function queryTavilyCategory(
       data = await response.json();
     } catch {
       console.warn("[scheduler:briefing] Failed to parse Tavily search JSON response");
-      return [];
+      return { results: [], status: "error" };
     }
-    return Array.isArray(data?.results) ? data.results : [];
+    return {
+      results: Array.isArray(data?.results) ? data.results : [],
+      status: "ok",
+    };
   } catch (err) {
     console.warn("[scheduler:briefing] Failed to fetch query bullets from Tavily:", err);
-    return [];
+    return { results: [], status: "error" };
   }
+}
+
+export async function queryTavilyCategory(
+  apiKey: string,
+  query: string,
+  days: number,
+  includeDomains?: string[]
+): Promise<TavilyRawResult[]> {
+  const outcome = await queryTavilyCategoryWithStatus(apiKey, query, days, includeDomains);
+  return outcome.results;
 }
 
 async function fetchCategoryCandidates(
   apiKey: string,
-  category: BriefingCategory
-): Promise<ProcessedStory[]> {
+  category: BriefingCategory,
+  ownerTimezone = "Asia/Kolkata"
+): Promise<{ stories: ProcessedStory[]; status: "ok" | "quota_exceeded" | "error" }> {
   const query = category.query ?? "";
-  if (!query) return [];
+  if (!query) return { stories: [], status: "ok" };
 
   const seenKeywordSets: Set<string>[] = [];
 
   const processCandidates = (
     rawResults: TavilyRawResult[],
-    allowedHours: number,
-    markOlder: boolean
+    allowedHours: number
   ): ProcessedStory[] => {
     const valid: ProcessedStory[] = [];
     for (const r of rawResults) {
@@ -639,8 +707,11 @@ async function fetchCategoryCandidates(
 
       const whyItMatters = buildWhyItMatters(r.content, headline);
       const { isAnalysis, label: analysisLabel } = extractAnalysisAndAuthor(r.title, r.content);
-      const { formatted: istFormatted, isOlderThan24h } = formatToIST(r.published_date, { compact: true });
-      const articleIsOlder = r.published_date ? isOlderThan24h : markOlder;
+      const { formatted: istFormatted, isOlderThan24h } = formatToOwnerTime(
+        r.published_date,
+        ownerTimezone,
+        { compact: true }
+      );
 
       valid.push({
         headline,
@@ -648,7 +719,7 @@ async function fetchCategoryCandidates(
         url: r.url,
         publishedDate: r.published_date,
         istFormatted,
-        isOlderThan24h: articleIsOlder,
+        isOlderThan24h,
         whyItMatters,
         isAnalysis,
         analysisLabel,
@@ -659,18 +730,26 @@ async function fetchCategoryCandidates(
   };
 
   // 1. Initial query with days = 1 (24h)
-  const initialRaw = await queryTavilyCategory(apiKey, query, 1, category.includeDomains);
-  const stories = processCandidates(initialRaw, 26, false);
+  const initialOutcome = await queryTavilyCategoryWithStatus(apiKey, query, 1, category.includeDomains);
+  if (initialOutcome.status !== "ok") {
+    return { stories: [], status: initialOutcome.status };
+  }
+  const stories = processCandidates(initialOutcome.results, 26);
 
-  // 2. Fallback retry with days = 2 if fewer than 2 results found
+  // 2. Fallback retry with days = 2 only when initial query succeeded with fewer than 2 results
+  let status: "ok" | "quota_exceeded" | "error" = "ok";
   if (stories.length < 2) {
-    const fallbackRaw = await queryTavilyCategory(apiKey, query, 2, category.includeDomains);
-    const fallbackStories = processCandidates(fallbackRaw, 50, true);
-    stories.push(...fallbackStories);
+    const fallbackOutcome = await queryTavilyCategoryWithStatus(apiKey, query, 2, category.includeDomains);
+    if (fallbackOutcome.status === "ok") {
+      const fallbackStories = processCandidates(fallbackOutcome.results, 50);
+      stories.push(...fallbackStories);
+    } else if (stories.length === 0) {
+      status = fallbackOutcome.status;
+    }
   }
 
   stories.sort((a, b) => b.score - a.score);
-  return stories;
+  return { stories, status };
 }
 
 function stripTelegramMarkdownChars(value: string): string {
@@ -736,35 +815,60 @@ function formatCategoryStories(
 
 export async function fetchCategoryNews(
   apiKey: string,
-  category: BriefingCategory
+  category: BriefingCategory,
+  ownerTimezone = "Asia/Kolkata"
 ): Promise<string> {
-  const stories = await fetchCategoryCandidates(apiKey, category);
+  const { stories } = await fetchCategoryCandidates(apiKey, category, ownerTimezone);
   return formatCategoryStories(stories, category);
 }
 
-export async function fetchBriefingSnapshot(_ownerTimezone: string): Promise<string | null> {
+export async function fetchBriefingSnapshot(ownerTimezone: string): Promise<string | null> {
   const { TAVILY_API_KEY } = env();
   if (!TAVILY_API_KEY || TAVILY_API_KEY === "mock_tavily_key") {
     return null;
   }
 
   const results = await Promise.allSettled(
-    BRIEFING_CATEGORIES.map((cat) => fetchCategoryCandidates(TAVILY_API_KEY, cat))
+    BRIEFING_CATEGORIES.map((cat) => fetchCategoryCandidates(TAVILY_API_KEY, cat, ownerTimezone))
   );
 
   const globalSeenKeywordSets: Set<string>[] = [];
   const sections: string[] = [];
+  let sawQuotaExceeded = false;
+  let sawError = false;
+
   for (let i = 0; i < BRIEFING_CATEGORIES.length; i++) {
     const cat = BRIEFING_CATEGORIES[i];
     const result = results[i];
-    const stories = result.status === "fulfilled" ? result.value : [];
-    const bullets = formatCategoryStories(stories, cat, globalSeenKeywordSets);
+    if (result.status !== "fulfilled") {
+      sawError = true;
+      continue;
+    }
+    if (result.value.status === "quota_exceeded") sawQuotaExceeded = true;
+    else if (result.value.status === "error") sawError = true;
+
+    const bullets = formatCategoryStories(result.value.stories, cat, globalSeenKeywordSets);
     if (bullets && bullets !== "Nothing significant today.") {
-      sections.push(`${cat.emoji} *${cat.label ?? cat.category}*\n${bullets}`);
+      sections.push(`${cat.emoji} **${cat.label ?? cat.category}**\n${bullets}`);
     }
   }
 
-  return sections.length > 0 ? sections.join("\n\n") : null;
+  if (sections.length > 0) {
+    if (sawQuotaExceeded) {
+      sections.push("_Note: Some categories skipped because the daily search quota was reached._");
+    } else if (sawError) {
+      sections.push("_Note: Some news categories were temporarily unavailable._");
+    }
+    return sections.join("\n\n");
+  }
+
+  if (sawQuotaExceeded) {
+    return "_Live news briefing unavailable today: daily search quota reached._";
+  }
+  if (sawError) {
+    return "_Live news briefing temporarily unavailable due to a search provider error._";
+  }
+  return null;
 }
 
 // ─── Daily Briefing Settings Action ──────────────────────────────────────────
@@ -777,10 +881,12 @@ export async function updateBriefingTimeAction(
   const normalizedTime = parseTimeString(rawTime);
   const { USER_NAME, USER_TIMEZONE } = env();
 
+  // Preserve existing customized profile name/timezone instead of clobbering with .env defaults
+  const existing = await store.getUserProfile(userId).catch(() => null);
   await store.upsertUserProfile({
     id: userId,
-    name: USER_NAME,
-    timezone: USER_TIMEZONE,
+    name: existing?.name ?? USER_NAME,
+    timezone: existing?.timezone ?? USER_TIMEZONE,
     briefing_time: normalizedTime,
   });
 

@@ -51,7 +51,7 @@ export interface DataStore {
   switchActiveSession(chatId: number, targetConversationId: string): Promise<ConversationSession>;
   updateSessionTitle(conversationId: string, title: string): Promise<void>;
   archiveSession(chatId: number): Promise<void>;
-  deleteSession(conversationId: string): Promise<void>;
+  deleteSession(conversationId: string, chatId?: number): Promise<void>;
   getSessionMessages(
     conversationId: string,
     limit?: number
@@ -88,7 +88,7 @@ export interface DataStore {
     newMemoryId: string
   ): Promise<void>;
   listMemories(userId: number, limit?: number): Promise<Memory[]>;
-  deleteMemory(memoryId: string): Promise<void>;
+  deleteMemory(memoryId: string, userId?: number): Promise<void>;
   getMemoryCount(userId?: number): Promise<number>;
 
   // ─── Reminders ─────────────────────────────────────────
@@ -104,12 +104,13 @@ export interface DataStore {
   getDueReminders(nowIso: string): Promise<Reminder[]>;
   claimDueReminders(nowIso: string, leaseDurationMs: number): Promise<Reminder[]>;
   getReminder(id: string, userId: number): Promise<Reminder | null>;
-  updateReminder(id: string, updates: Partial<Reminder>): Promise<Reminder>;
-  getTodayReminders(userId: number, endOfDayIso: string): Promise<Reminder[]>;
+  updateReminder(id: string, updates: Partial<Reminder>, userId?: number): Promise<Reminder>;
+  getTodayReminders(userId: number, endOfDayIso: string, startOfDayIso?: string): Promise<Reminder[]>;
   getActiveReminderCount(userId?: number): Promise<number>;
 
   // ─── Scheduled Briefings & Concurrency ─────────────────
   claimDailyBriefing(userId: number, briefingDate: string, scheduledAtIso: string): Promise<boolean>;
+  releaseDailyBriefingClaim?(userId: number, briefingDate: string): Promise<void>;
   markDailyBriefingSent(userId: number, briefingDate: string, modelUsed?: string): Promise<void>;
   getLastBriefingDate(userId: number): Promise<string | null>;
 
@@ -124,4 +125,8 @@ export interface DataStore {
     payload?: Json,
     error?: string | null
   ): Promise<void>;
+  getActivityLogs?(
+    eventType: string,
+    dateStr?: string
+  ): Promise<Array<{ created_at: string; payload: Json | null }>>;
 }

@@ -1,10 +1,8 @@
 import type { Context } from "grammy";
 import { searchChatHistory } from "../../services/session.service.js";
 import { env } from "../../config/env.js";
-
-function escapeMarkdownText(text: string): string {
-  return text.replace(/([_*[\]`])/g, "\\$1");
-}
+import { escapeHtml } from "../../utils/sanitize.js";
+import { replyHtmlSafe, formatCommandError } from "../../utils/telegram.js";
 
 export async function handleHistory(ctx: Context): Promise<void> {
   const chatId = ctx.chat?.id;
@@ -14,20 +12,14 @@ export async function handleHistory(ctx: Context): Promise<void> {
   const rawQuery = typeof ctx.match === "string" ? ctx.match.trim() : "";
 
   if (!rawQuery) {
-    await ctx
-      .reply(
-        "🔍 **Conversation History Search**\n\n" +
-          "Search through all past chats, decisions, and instructions:\n" +
-          "• Usage: `/history <query>`\n" +
-          "• Example: `/history Railway deployment port`\n" +
-          "• Example: `/history Supabase pgvector schema`",
-        { parse_mode: "Markdown" }
-      )
-      .catch(async () => {
-        await ctx.reply(
-          "🔍 Conversation History Search\n\nUsage: /history <query>\nExample: /history Railway deployment"
-        );
-      });
+    await replyHtmlSafe(
+      ctx,
+      "🔍 <b>Conversation History Search</b>\n\n" +
+        "Search through all past chats, decisions, and instructions:\n" +
+        "• Usage: <code>/history &lt;query&gt;</code>\n" +
+        "• Example: <code>/history Railway deployment port</code>\n" +
+        "• Example: <code>/history Supabase pgvector schema</code>"
+    );
     return;
   }
 
@@ -35,24 +27,16 @@ export async function handleHistory(ctx: Context): Promise<void> {
     const results = await searchChatHistory(chatId, rawQuery, 6);
 
     if (results.length === 0) {
-      await ctx
-        .reply(
-          `🔍 **No historical messages found matching:** _${escapeMarkdownText(rawQuery)}_`,
-          { parse_mode: "Markdown" }
-        )
-        .catch(async () => {
-          await ctx.reply(`🔍 No historical messages found matching: "${rawQuery}"`);
-        });
+      await replyHtmlSafe(
+        ctx,
+        `🔍 <b>No historical messages found matching:</b> <i>${escapeHtml(rawQuery)}</i>`
+      );
       return;
     }
 
-    const header = `🔍 **History Matches for "${escapeMarkdownText(rawQuery)}" (${results.length}):**`;
-    await ctx.reply(header, { parse_mode: "Markdown" }).catch(async () => {
-      await ctx.reply(`🔍 History Matches for "${rawQuery}" (${results.length}):`);
-    });
-
-    for (const match of results) {
-      const sessionTitle = escapeMarkdownText(match.sessionTitle ?? "Untitled Session");
+    // Batch matches into one concise HTML card instead of flooding separate messages
+    const cards = results.map((match) => {
+      const sessionTitle = escapeHtml(match.sessionTitle ?? "Untitled Session");
       const roleLabel = match.role === "user" ? "👤 Boss" : "🤖 FRIDAY";
       const dateStr = match.createdAt
         ? new Date(match.createdAt).toLocaleDateString("en-US", {
@@ -63,30 +47,24 @@ export async function handleHistory(ctx: Context): Promise<void> {
             minute: "2-digit",
           })
         : "";
-
-      // Truncate long content to 250 chars for clean chat preview
       const contentExcerpt =
         match.content.length > 280
           ? `${match.content.slice(0, 277)}...`
           : match.content;
 
-      const card =
-        `🧵 **${sessionTitle}**\n` +
-        `🏷️ ${roleLabel} • 🕒 \`${dateStr}\`\n\n` +
-        `> ${escapeMarkdownText(contentExcerpt)}`;
+      return (
+        `🧵 <b>${sessionTitle}</b>\n` +
+        `🏷️ ${roleLabel} • 🕒 <code>${escapeHtml(dateStr)}</code>\n` +
+        `<blockquote>${escapeHtml(contentExcerpt)}</blockquote>`
+      );
+    });
 
-      await ctx
-        .reply(card, { parse_mode: "Markdown" })
-        .catch(async () => {
-          await ctx.reply(
-            `[${sessionTitle}] ${roleLabel} (${dateStr}):\n${contentExcerpt}`
-          );
-        });
-    }
+    const body =
+      `🔍 <b>History Matches for "${escapeHtml(rawQuery)}" (${results.length}):</b>\n\n` +
+      cards.join("\n\n");
+    await replyHtmlSafe(ctx, body);
   } catch (err) {
     console.error("[bot:history] Error searching history:", err);
-    await ctx.reply(
-      `⚠️ Failed to search conversation history: ${err instanceof Error ? err.message : "Unknown error"}`
-    );
+    await replyHtmlSafe(ctx, formatCommandError("Failed to search conversation history", err));
   }
 }

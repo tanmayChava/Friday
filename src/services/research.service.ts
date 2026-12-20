@@ -1,5 +1,8 @@
 import { env } from "../config/env.js";
 import { checkAndIncrementUsage } from "./cost-tracker.service.js";
+import { redactSecrets } from "../utils/sanitize.js";
+
+const TAVILY_FETCH_TIMEOUT_MS = 15_000;
 
 export interface WebSearchOptions {
   maxResults?: number;
@@ -42,12 +45,16 @@ export async function webSearchAction(
       ? { maxResults: optionsOrMaxResults }
       : optionsOrMaxResults;
 
-  const maxResults = options.maxResults ?? 5;
+  const rawMaxResults = options.maxResults ?? 5;
+  const maxResults = Math.min(20, Math.max(1, Math.round(rawMaxResults)));
   const topic = options.topic ?? "general";
-  const days = options.days ?? (topic === "news" ? 1 : undefined);
+  const rawDays = options.days ?? (topic === "news" ? 1 : undefined);
+  const days =
+    typeof rawDays === "number" && Number.isFinite(rawDays)
+      ? Math.min(365, Math.max(1, Math.round(rawDays)))
+      : undefined;
 
   const payload: Record<string, unknown> = {
-    api_key: TAVILY_API_KEY,
     query: trimmed,
     max_results: maxResults,
     search_depth: "basic",
@@ -62,18 +69,30 @@ export async function webSearchAction(
     payload.days = days;
   }
 
-  const response = await fetch("https://api.tavily.com/search", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${TAVILY_API_KEY}`,
-    },
-    body: JSON.stringify(payload),
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => {
+    controller.abort(new Error(`Tavily search timed out after ${TAVILY_FETCH_TIMEOUT_MS / 1000}s`));
+  }, TAVILY_FETCH_TIMEOUT_MS);
+
+  let response: Response;
+  try {
+    response = await fetch("https://api.tavily.com/search", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${TAVILY_API_KEY}`,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
 
   if (!response.ok) {
     const errBody = await response.text().catch(() => "");
-    const safeErrBody = TAVILY_API_KEY ? errBody.replaceAll(TAVILY_API_KEY, "[REDACTED]") : errBody;
+    const rawRedacted = TAVILY_API_KEY ? errBody.replaceAll(TAVILY_API_KEY, "[REDACTED]") : errBody;
+    const safeErrBody = redactSecrets(rawRedacted);
     throw new Error(
       `Tavily search failed (${response.status} ${response.statusText}): ${safeErrBody}`
     );
@@ -95,7 +114,7 @@ export async function webSearchAction(
     results: rawResults.map((r: any) => ({
       title: typeof r?.title === "string" ? r.title : "Untitled",
       url: typeof r?.url === "string" ? r.url : "",
-      snippet: typeof r?.content === "string" ? r.content.slice(0, 300) : "",
+      snippet: typeof r?.content === "string" ? r.content.slice(0, 600) : "",
       publishedDate: typeof r?.published_date === "string" ? r.published_date : null,
     })),
   };

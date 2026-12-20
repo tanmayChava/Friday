@@ -1,10 +1,11 @@
 import { z } from "zod";
 import { getDataStore } from "../db/datastore-provider.js";
 import { rememberAction } from "../actions/actions.js";
-import { getModel } from "./model.service.js";
+import { getModel, getFallbackChain, isRetriableModelError } from "./model.service.js";
 import { generateText } from "ai";
 import type { DataStore } from "../db/datastore.js";
 import { checkAndIncrementUsage } from "./cost-tracker.service.js";
+import { env } from "../config/env.js";
 
 /**
  * ADR-0006: Rolling 30-Day Message Retention with Fact Compaction
@@ -17,12 +18,28 @@ import { checkAndIncrementUsage } from "./cost-tracker.service.js";
 
 const RETENTION_DAYS = 30;
 const COMPACTION_BATCH_SIZE = 50;
+const MAX_BATCHES_PER_CONV = 3;
 const MAX_EXTRACTION_FAILURES = 3;
+const MAX_QUARANTINE_ENTRIES = 500;
+const COMPACTION_LLM_RESERVE = 30; // Reserve daily LLM calls for daytime owner chat
+const EXTRACTION_TIMEOUT_MS = 25_000;
 const conversationFailureCounts = new Map<string, number>();
+const persistedFactKeys = new Map<string, Set<string>>();
+
+function recordConversationFailure(conversationId: string): number {
+  const next = (conversationFailureCounts.get(conversationId) ?? 0) + 1;
+  conversationFailureCounts.set(conversationId, next);
+  if (conversationFailureCounts.size > MAX_QUARANTINE_ENTRIES) {
+    const oldest = conversationFailureCounts.keys().next().value;
+    if (oldest !== undefined) conversationFailureCounts.delete(oldest);
+  }
+  return next;
+}
 
 /** For testing or resetting quarantine state */
 export function resetCompactionQuarantine(): void {
   conversationFailureCounts.clear();
+  persistedFactKeys.clear();
 }
 
 const EXTRACTION_PROMPT = `You are a fact extraction engine. Given a batch of conversation messages between a user and their AI assistant, extract any durable personal facts, preferences, decisions, or important information worth remembering long-term.
@@ -129,85 +146,117 @@ export async function runFactCompaction(
       continue;
     }
 
-    try {
-      const oldMessages = await store.getConversationMessagesBefore(
-        conversationId,
-        cutoffDate,
-        COMPACTION_BATCH_SIZE
-      );
+    const maxBatches = options?.softDelete ? MAX_BATCHES_PER_CONV : 1;
+    let abortedDueToQuota = false;
 
-      if (!oldMessages || oldMessages.length === 0) continue;
+    for (let batch = 0; batch < maxBatches; batch++) {
+      try {
+        const oldMessages = await store.getConversationMessagesBefore(
+          conversationId,
+          cutoffDate,
+          COMPACTION_BATCH_SIZE
+        );
 
-      const extraction = await extractor(oldMessages);
+        if (!oldMessages || oldMessages.length === 0) break;
 
-      if (extraction.abortedDueToQuota) {
-        console.warn(
-          `[compaction] Aborting compaction run: LLM usage limit reached while processing conversation ${conversationId}.`
+        const extraction = await extractor(oldMessages);
+
+        if (extraction.abortedDueToQuota) {
+          console.warn(
+            `[compaction] Aborting compaction run: LLM usage limit reached while processing conversation ${conversationId}.`
+          );
+          abortedDueToQuota = true;
+          break;
+        }
+
+        if (!extraction.success) {
+          const nextFailures = recordConversationFailure(conversationId);
+          console.error(
+            `[compaction] Skipping message deletion for conversation ${conversationId} due to extraction failure (attempt ${nextFailures}/${MAX_EXTRACTION_FAILURES}).`
+          );
+          break;
+        }
+
+        // In hard-delete mode, if messages exist but 0 facts were extracted, abort deletion to prevent silent message loss.
+        // In soft-delete mode, messages are preserved with compacted_at, so archiving them is non-destructive.
+        if (!options?.softDelete && extraction.facts.length === 0 && oldMessages.length > 0) {
+          console.warn(
+            `[compaction] Aborting hard-deletion for conversation ${conversationId}: 0 facts extracted from ${oldMessages.length} existing messages to prevent permanent message loss.`
+          );
+          break;
+        }
+
+        let storedSet = persistedFactKeys.get(conversationId);
+        if (!storedSet) {
+          storedSet = new Set<string>();
+          persistedFactKeys.set(conversationId, storedSet);
+          if (persistedFactKeys.size > MAX_QUARANTINE_ENTRIES) {
+            const oldest = persistedFactKeys.keys().next().value;
+            if (oldest !== undefined) persistedFactKeys.delete(oldest);
+          }
+        }
+
+        const ownerId = env().TELEGRAM_ALLOWED_USER_ID;
+        let allFactsStored = true;
+        for (const fact of extraction.facts) {
+          const factKey = fact.content.trim().toLowerCase();
+          if (storedSet.has(factKey)) {
+            continue;
+          }
+          try {
+            await rememberAction(
+              fact.content,
+              [...(fact.tags ?? []), "compacted"],
+              fact.importance ?? 3,
+              store,
+              ownerId,
+              "system"
+            );
+            storedSet.add(factKey);
+            totalFacts++;
+          } catch (err) {
+            allFactsStored = false;
+            console.warn("[compaction] Failed to store extracted fact:", err);
+          }
+        }
+
+        // Never delete source messages when any fact write failed.
+        if (!allFactsStored) {
+          const nextFailures = recordConversationFailure(conversationId);
+          console.error(
+            `[compaction] Retaining messages for conversation ${conversationId} because one or more facts could not be stored (attempt ${nextFailures}/${MAX_EXTRACTION_FAILURES}).`
+          );
+          break;
+        }
+
+        // Safe batch deletion / soft-deletion: Delete ONLY the exact message IDs that were extracted and processed
+        const extractedMessageIds = oldMessages.map((m) => m.id);
+        let deletedCount = 0;
+        if (options?.softDelete && typeof store.markMessagesCompacted === "function") {
+          deletedCount = await store.markMessagesCompacted(extractedMessageIds);
+        } else {
+          deletedCount = await store.deleteMessagesByIds(extractedMessageIds);
+        }
+
+        totalDeleted += deletedCount;
+        if (batch === 0) conversationsProcessed++;
+
+        // Successfully processed: clear failure count and retry dedup cache
+        conversationFailureCounts.delete(conversationId);
+        persistedFactKeys.delete(conversationId);
+
+        if (oldMessages.length < COMPACTION_BATCH_SIZE) break;
+      } catch (err) {
+        const nextFailures = recordConversationFailure(conversationId);
+        console.error(
+          `[compaction] Error processing conversation ${conversationId} (attempt ${nextFailures}/${MAX_EXTRACTION_FAILURES}):`,
+          err
         );
         break;
       }
-
-      if (!extraction.success) {
-        const nextFailures = (conversationFailureCounts.get(conversationId) ?? 0) + 1;
-        conversationFailureCounts.set(conversationId, nextFailures);
-        console.error(
-          `[compaction] Skipping message deletion for conversation ${conversationId} due to extraction failure (attempt ${nextFailures}/${MAX_EXTRACTION_FAILURES}).`
-        );
-        continue;
-      }
-
-      // In hard-delete mode, if messages exist but 0 facts were extracted, abort deletion to prevent silent message loss.
-      // In soft-delete mode, messages are preserved with compacted_at, so archiving them is non-destructive.
-      if (!options?.softDelete && extraction.facts.length === 0 && oldMessages.length > 0) {
-        console.warn(
-          `[compaction] Aborting hard-deletion for conversation ${conversationId}: 0 facts extracted from ${oldMessages.length} existing messages to prevent permanent message loss.`
-        );
-        continue;
-      }
-
-      let allFactsStored = true;
-      for (const fact of extraction.facts) {
-        try {
-          await rememberAction(
-            fact.content,
-            [...(fact.tags ?? []), "compacted"],
-            fact.importance ?? 3,
-            store
-          );
-          totalFacts++;
-        } catch (err) {
-          allFactsStored = false;
-          console.warn("[compaction] Failed to store extracted fact:", err);
-        }
-      }
-
-      // Never delete source messages when any fact write failed.
-      if (!allFactsStored) {
-        const nextFailures = (conversationFailureCounts.get(conversationId) ?? 0) + 1;
-        conversationFailureCounts.set(conversationId, nextFailures);
-        console.error(
-          `[compaction] Retaining messages for conversation ${conversationId} because one or more facts could not be stored (attempt ${nextFailures}/${MAX_EXTRACTION_FAILURES}).`
-        );
-        continue;
-      }
-
-      // Safe batch deletion / soft-deletion: Delete ONLY the exact message IDs that were extracted and processed
-      const extractedMessageIds = oldMessages.map((m) => m.id);
-      let deletedCount = 0;
-      if (options?.softDelete && typeof store.markMessagesCompacted === "function") {
-        deletedCount = await store.markMessagesCompacted(extractedMessageIds);
-      } else {
-        deletedCount = await store.deleteMessagesByIds(extractedMessageIds);
-      }
-
-      totalDeleted += deletedCount;
-      conversationsProcessed++;
-
-      // Successfully processed: clear failure count
-      conversationFailureCounts.delete(conversationId);
-    } catch (err) {
-      console.error(`[compaction] Error processing conversation ${conversationId}:`, err);
     }
+
+    if (abortedDueToQuota) break;
   }
 
   console.log(
@@ -304,42 +353,58 @@ export async function extractFacts(
   facts: Array<{ content: string; importance: number; tags: string[] }>;
   abortedDueToQuota?: boolean;
 }> {
-  try {
-    const usageCheck = await checkAndIncrementUsage("llm");
-    if (!usageCheck.allowed) {
-      console.warn("[compaction] Fact extraction aborted: LLM usage limit reached.");
-      return { success: false, facts: [], abortedDueToQuota: true };
-    }
-
-    const conversationText = messages
-      .map((m) => `[${m.role}] ${m.content}`)
-      .join("\n");
-
-    const result = await generateText({
-      model: getModel(),
-      system: EXTRACTION_PROMPT,
-      messages: [{ role: "user", content: conversationText }],
-      maxSteps: 1,
-    });
-
-    const cleaned = cleanJsonText(result.text);
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(cleaned);
-    } catch {
-      console.error("[compaction] Fact extraction returned invalid JSON text:", cleaned);
-      return { success: false, facts: [] };
-    }
-
-    const parseResult = FactExtractionResponseSchema.safeParse(parsed);
-    if (!parseResult.success) {
-      console.error("[compaction] Fact extraction schema validation failed:", parseResult.error.format());
-      return { success: false, facts: [] };
-    }
-
-    return { success: true, facts: parseResult.data };
-  } catch (err) {
-    console.error("[compaction] Fact extraction failed:", err);
-    return { success: false, facts: [] };
+  const usageCheck = await checkAndIncrementUsage("llm", { reserve: COMPACTION_LLM_RESERVE });
+  if (!usageCheck.allowed) {
+    console.warn("[compaction] Fact extraction aborted: LLM usage reserve reached to preserve chat quota.");
+    return { success: false, facts: [], abortedDueToQuota: true };
   }
+
+  const conversationText = messages
+    .map((m) => `[${m.role}] ${m.content}`)
+    .join("\n");
+
+  const models = [getModel(), ...getFallbackChain().map((f) => f.model)];
+  let lastErr: unknown;
+
+  for (const model of models) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("Fact extraction timed out")), EXTRACTION_TIMEOUT_MS);
+    try {
+      const result = await generateText({
+        model,
+        system: EXTRACTION_PROMPT,
+        messages: [{ role: "user", content: conversationText }],
+        maxSteps: 1,
+        abortSignal: controller.signal,
+      });
+
+      const cleaned = cleanJsonText(result.text);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(cleaned);
+      } catch {
+        console.error("[compaction] Fact extraction returned invalid JSON text:", cleaned);
+        return { success: false, facts: [] };
+      }
+
+      const parseResult = FactExtractionResponseSchema.safeParse(parsed);
+      if (!parseResult.success) {
+        console.error("[compaction] Fact extraction schema validation failed:", parseResult.error.format());
+        return { success: false, facts: [] };
+      }
+
+      return { success: true, facts: parseResult.data };
+    } catch (err) {
+      lastErr = err;
+      if (isRetriableModelError(err)) {
+        continue;
+      }
+      break;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  console.error("[compaction] Fact extraction failed:", lastErr);
+  return { success: false, facts: [] };
 }

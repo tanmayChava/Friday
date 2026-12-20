@@ -50,7 +50,15 @@ export const EnvSchema = z.object({
       if (!val || val.trim() === "") return undefined;
       return val.trim().replace(/\/+$/, "");
     })
-    .pipe(z.string().url().optional()), // only validate as URL if actually set
+    .pipe(
+      z
+        .string()
+        .url("WEBHOOK_URL must be a valid URL")
+        .refine((url) => url.startsWith("https://"), {
+          message: "WEBHOOK_URL must use https:// (Telegram requires HTTPS for webhooks)",
+        })
+        .optional()
+    ),
   TELEGRAM_WEBHOOK_SECRET: z
     .string()
     .optional()
@@ -60,7 +68,9 @@ export const EnvSchema = z.object({
     .optional()
     .transform((val) => Number(process.env.PORT || val || "8080"))
     .refine((port) => Number.isInteger(port) && port >= 1 && port <= 65535, {
-      message: "HEALTH_PORT must be a valid port number (1-65535)",
+      message: process.env.PORT
+        ? `PORT ("${process.env.PORT}") must be a valid port number (1-65535)`
+        : "HEALTH_PORT must be a valid port number (1-65535)",
     }),
 
     NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
@@ -97,17 +107,6 @@ export function validateEnv(): Env {
   }
 
   _env = result.data;
-
-  // A public webhook without Telegram's secret header is forgeable. Fail closed
-  // instead of silently running the owner-only bot behind an unauthenticated URL.
-  if (_env.WEBHOOK_URL && (!_env.TELEGRAM_WEBHOOK_SECRET || _env.TELEGRAM_WEBHOOK_SECRET.length < 16)) {
-    console.error(
-      "\n❌ TELEGRAM_WEBHOOK_SECRET is required (at least 16 characters) when WEBHOOK_URL is configured.\n" +
-        "Set a random secret (at least 16 characters) or remove WEBHOOK_URL to use polling.\n"
-    );
-    process.exit(1);
-  }
-
   return _env;
 }
 

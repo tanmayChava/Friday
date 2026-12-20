@@ -1,9 +1,12 @@
 import { generateText, type LanguageModel } from "ai";
 import { getDataStore } from "../db/datastore-provider.js";
 import type { DataStore } from "../db/datastore.js";
-import { getModel } from "./model.service.js";
+import { getModel, getFallbackChain, isRetriableModelError } from "./model.service.js";
 import { checkAndIncrementUsage } from "./cost-tracker.service.js";
 import type { ConversationSession, HistorySearchResult } from "../db/schema.js";
+
+const AUTO_TITLE_TIMEOUT_MS = 10_000;
+const _inFlightAutoTitleLocks = new Set<string>();
 
 const TITLE_PROMPT = `You are a concise conversation titler. Given the first few messages of a dialogue between a user and their AI assistant, produce a brief 3 to 5 word topic title.
 Rules:
@@ -20,6 +23,11 @@ export async function maybeAutoTitleSession(
   store: DataStore = getDataStore(),
   model?: LanguageModel
 ): Promise<string | null> {
+  if (_inFlightAutoTitleLocks.has(conversationId)) {
+    return null;
+  }
+  _inFlightAutoTitleLocks.add(conversationId);
+
   try {
     // 1. Guard against redundant titling: return existing title if already titled
     if (typeof store.getSession === "function") {
@@ -49,20 +57,41 @@ export async function maybeAutoTitleSession(
       .map((m) => `${m.role.toUpperCase()}: ${m.content.slice(0, 300)}`)
       .join("\n");
 
-    const result = await generateText({
-      model: model ?? getModel(),
-      system: TITLE_PROMPT,
-      prompt: `Dialogue:\n${transcript}\n\nTitle:`,
-      maxTokens: 20,
-    });
+    const candidates: LanguageModel[] = model
+      ? [model]
+      : [getModel(), ...getFallbackChain().map((f) => f.model)];
 
-    const cleanedTitle = result.text.replace(/["'`*]/g, "").trim();
-    if (cleanedTitle && cleanedTitle.length > 2) {
-      await store.updateSessionTitle(conversationId, cleanedTitle);
-      return cleanedTitle;
+    for (const activeModel of candidates) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new Error("Auto-title timed out")), AUTO_TITLE_TIMEOUT_MS);
+      try {
+        const result = await generateText({
+          model: activeModel,
+          system: TITLE_PROMPT,
+          prompt: `Dialogue:\n${transcript}\n\nTitle:`,
+          maxTokens: 20,
+          abortSignal: controller.signal,
+        });
+
+        const cleanedTitle = result.text.replace(/["'`*]/g, "").trim();
+        if (cleanedTitle && cleanedTitle.length > 2) {
+          await store.updateSessionTitle(conversationId, cleanedTitle);
+          return cleanedTitle;
+        }
+        return null;
+      } catch (err) {
+        if (!model && isRetriableModelError(err)) {
+          continue;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+      }
     }
   } catch (err) {
     console.warn(`[session.service] Auto-titling failed for ${conversationId}:`, err);
+  } finally {
+    _inFlightAutoTitleLocks.delete(conversationId);
   }
   return null;
 }
@@ -106,9 +135,10 @@ export async function getSession(
 
 export async function deleteSession(
   conversationId: string,
-  store: DataStore = getDataStore()
+  store: DataStore = getDataStore(),
+  chatId?: number
 ): Promise<void> {
-  return store.deleteSession(conversationId);
+  return store.deleteSession(conversationId, chatId);
 }
 
 export async function searchChatHistory(

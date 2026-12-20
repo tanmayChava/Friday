@@ -17,8 +17,8 @@ import { handleHistory } from "./commands/history.js";
 import { getAssistantEngine, AssistantEngine } from "../services/agent.service.js";
 import { getScheduler, ProactiveScheduler, TelegramDispatcher } from "../services/scheduler.service.js";
 import { registerCallbacks } from "./callbacks/index.js";
-import { chunkMessage } from "../utils/chunk.js";
-import { redactSecrets } from "../utils/sanitize.js";
+import { chunkMarkdownAsHtml, replyHtmlSafe } from "../utils/telegram.js";
+import { escapeHtml, redactSecrets } from "../utils/sanitize.js";
 
 export interface BotFactoryOptions {
   token?: string;
@@ -31,6 +31,27 @@ export function createBot(options: BotFactoryOptions = {}): Bot {
   const bot = new Bot(token);
   const engine = options.assistantEngine ?? getAssistantEngine();
   const scheduler = options.scheduler ?? getScheduler();
+
+  // Per-chat turn serialization so concurrent webhook messages don't race on history/context
+  const chatLocks = new Map<number, Promise<void>>();
+  const withChatLock = async (chatId: number, fn: () => Promise<void>): Promise<void> => {
+    const previous = chatLocks.get(chatId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.then(() => current);
+    chatLocks.set(chatId, chained);
+    try {
+      await previous;
+      await fn();
+    } finally {
+      release();
+      if (chatLocks.get(chatId) === chained) {
+        chatLocks.delete(chatId);
+      }
+    }
+  };
 
   // Wire dispatcher and scheduler to engine so interactive confirmations and briefing updates stay aligned
   const dispatcher = new TelegramDispatcher(bot);
@@ -62,47 +83,52 @@ export function createBot(options: BotFactoryOptions = {}): Bot {
   // Interactive callback query handlers (modularized in ./callbacks/)
   registerCallbacks(bot, scheduler);
 
+  // Polite response for unsupported non-text media instead of silent drop
+  bot.on(
+    [
+      "message:voice",
+      "message:audio",
+      "message:photo",
+      "message:document",
+      "message:video",
+      "message:sticker",
+    ],
+    async (ctx) => {
+      await replyHtmlSafe(
+        ctx,
+        "I currently handle <b>text messages</b> only, Boss. Please type out your request and I'll jump right on it."
+      );
+    }
+  );
+
   // Natural language message handler (core reasoning loop)
   bot.on("message:text", async (ctx) => {
     const text = ctx.message.text;
     const chatId = ctx.chat.id;
 
-    // Send continuous typing indicator while agent processes
-    await ctx.replyWithChatAction("typing").catch(() => {});
+    // Non-blocking typing indicator while agent processes
+    void ctx.replyWithChatAction("typing").catch(() => {});
     const interval = setInterval(() => {
       void ctx.replyWithChatAction("typing").catch(() => {});
     }, 4000);
 
     try {
-      const response = await engine.reply(chatId, text);
-
-      const chunks = chunkMessage(response, 4000);
-      for (const chunk of chunks) {
-        try {
-          await ctx.reply(chunk, {
-            parse_mode: "Markdown",
-            link_preview_options: { is_disabled: true },
-          });
-        } catch {
-          // Markdown parse failure fallback
-          await ctx.reply(chunk, {
+      await withChatLock(chatId, async () => {
+        const response = await engine.reply(chatId, text);
+        const htmlChunks = chunkMarkdownAsHtml(response);
+        for (const chunk of htmlChunks) {
+          await replyHtmlSafe(ctx, chunk, {
             link_preview_options: { is_disabled: true },
           });
         }
-      }
+      });
     } catch (error) {
       console.error("[bot:agent] Failed to generate response:", error);
-      const errMsg = redactSecrets(error instanceof Error ? error.message : "Unknown error");
-      await ctx
-        .reply(
-          `⚠️ **Encountered an issue processing that:** ${errMsg}\n\nPlease try again or ask with more specifics, Boss.`,
-          { parse_mode: "Markdown" }
-        )
-        .catch(async () => {
-          await ctx.reply(
-            `⚠️ Encountered an issue processing that: ${errMsg}\n\nPlease try again or ask with more specifics, Boss.`
-          );
-        });
+      const errMsg = redactSecrets(error instanceof Error ? error.message : "Unknown error").slice(0, 1200);
+      await replyHtmlSafe(
+        ctx,
+        `⚠️ <b>Encountered an issue processing that:</b> ${escapeHtml(errMsg)}\n\nPlease try again or ask with more specifics, Boss.`
+      );
     } finally {
       clearInterval(interval);
     }
