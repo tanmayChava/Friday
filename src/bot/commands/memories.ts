@@ -2,7 +2,8 @@ import type { Context } from "grammy";
 import { InlineKeyboard } from "grammy";
 import { listMemories, searchMemories } from "../../services/memory.service.js";
 import { env } from "../../config/env.js";
-import { escapeMarkdownText } from "../../utils/sanitize.js";
+import { escapeHtml } from "../../utils/sanitize.js";
+import { replyHtmlSafe, formatCommandError } from "../../utils/telegram.js";
 
 export async function handleMemories(ctx: Context): Promise<void> {
   const { USER_TIMEZONE } = env();
@@ -16,30 +17,24 @@ export async function handleMemories(ctx: Context): Promise<void> {
 
     if (memories.length === 0) {
       if (isSearch) {
-        await ctx.reply(
-          `🧠 **No memories found matching:** _${escapeMarkdownText(rawQuery)}_`,
-          { parse_mode: "Markdown" }
-        ).catch(async () => {
-          await ctx.reply(`🧠 No memories found matching: "${rawQuery}"`);
-        });
+        await replyHtmlSafe(
+          ctx,
+          `🧠 <b>No memories found matching:</b> <i>${escapeHtml(rawQuery)}</i>`
+        );
       } else {
-        await ctx.reply(
-          "🧠 **No memories stored yet.**\nUse `/remember <fact>` to save personal preferences or notes, Boss!",
-          { parse_mode: "Markdown" }
-        ).catch(async () => {
-          await ctx.reply("🧠 No memories stored yet.\nUse /remember <fact> to save personal preferences or notes, Boss!");
-        });
+        await replyHtmlSafe(
+          ctx,
+          "🧠 <b>No memories stored yet.</b>\nUse <code>/remember &lt;fact&gt;</code> to save personal preferences or notes, Boss!"
+        );
       }
       return;
     }
 
     const header = isSearch
-      ? `🧠 **Memories Matching:** _${escapeMarkdownText(rawQuery)}_ (${memories.length})`
-      : `🧠 **Stored Long-Term Memories (${memories.length})**:`;
+      ? `🧠 <b>Memories Matching:</b> <i>${escapeHtml(rawQuery)}</i> (${memories.length})`
+      : `🧠 <b>Stored Long-Term Memories (${memories.length}):</b>`;
 
-    await ctx.reply(header, { parse_mode: "Markdown" }).catch(async () => {
-      await ctx.reply(isSearch ? `🧠 Memories Matching: "${rawQuery}" (${memories.length})` : `🧠 Stored Long-Term Memories (${memories.length}):`);
-    });
+    await replyHtmlSafe(ctx, header);
 
     for (const mem of memories) {
       const dateStr = mem.created_at
@@ -51,34 +46,21 @@ export async function handleMemories(ctx: Context): Promise<void> {
           })
         : "";
 
-      const rawTagsBadge = mem.tags && mem.tags.length > 0 ? ` [${mem.tags.join(", ")}]` : "";
       const escapedTagsBadge =
         mem.tags && mem.tags.length > 0
-          ? ` [${mem.tags.map(escapeMarkdownText).join(", ")}]`
+          ? ` [${mem.tags.map(escapeHtml).join(", ")}]`
           : "";
-      const dateSuffix = dateStr ? `  📅 Saved: \`${dateStr}\`` : "";
+      const dateSuffix = dateStr ? `  📅 Saved: <code>${escapeHtml(dateStr)}</code>` : "";
       const keyboard = new InlineKeyboard().text("❌ Delete", `memory:delete:${mem.id}`);
 
       const rawPreview =
         mem.content.length > 3500 ? `${mem.content.slice(0, 3497)}...` : mem.content;
-      const escapedContent = escapeMarkdownText(rawPreview);
-      const text = `• **${escapedContent}**${escapedTagsBadge}\n${dateSuffix}`;
+      const text = `• <b>${escapeHtml(rawPreview)}</b>${escapedTagsBadge}\n${dateSuffix}`;
 
-      await ctx
-        .reply(text, {
-          parse_mode: "Markdown",
-          reply_markup: keyboard,
-        })
-        .catch(async () => {
-          await ctx.reply(`• ${rawPreview}${rawTagsBadge}\n  Saved: ${dateStr}`, {
-            reply_markup: keyboard,
-          });
-        });
+      await replyHtmlSafe(ctx, text, { reply_markup: keyboard });
     }
   } catch (error) {
     console.error("[bot:memories] Error fetching memories:", error);
-    await ctx.reply(
-      `⚠️ Failed to load memories: ${error instanceof Error ? error.message : "Unknown error"}`
-    );
+    await replyHtmlSafe(ctx, formatCommandError("Failed to load memories", error));
   }
 }

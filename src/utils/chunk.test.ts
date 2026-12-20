@@ -105,4 +105,14 @@ describe("chunkMessage", () => {
       expect(getOpenCodeFence(chunk)).toBeNull();
     }
   });
+
+  it("preserves leading indentation inside split code blocks and recognizes ~~~ fences", () => {
+    const code = "~~~python\n    def foo():\n        return 1\n    def bar():\n        return 2\n~~~";
+    const chunks = chunkMessage(code, 50);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.slice(1).some((c) => c.includes("    def bar():") || c.includes("        return"))).toBe(true);
+    for (const chunk of chunks) {
+      expect(getOpenCodeFence(chunk)).toBeNull();
+    }
+  });
 });

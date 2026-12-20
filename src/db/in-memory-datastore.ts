@@ -350,7 +350,9 @@ export class InMemoryDataStore implements DataStore {
     }
   }
 
-  async deleteSession(conversationId: string): Promise<void> {
+  async deleteSession(conversationId: string, chatId?: number): Promise<void> {
+    const conv = this.conversations.get(conversationId);
+    if (conv && chatId !== undefined && conv.telegram_chat_id !== chatId) return;
     this.conversations.delete(conversationId);
     for (const [id, msg] of this.messages.entries()) {
       if (msg.conversation_id === conversationId) {
@@ -695,9 +697,11 @@ export class InMemoryDataStore implements DataStore {
     return r;
   }
 
-  async updateReminder(id: string, updates: Partial<Reminder>): Promise<Reminder> {
+  async updateReminder(id: string, updates: Partial<Reminder>, userId?: number): Promise<Reminder> {
     const r = this.reminders.get(id);
-    if (!r) throw new Error("Reminder not found");
+    if (!r || (userId !== undefined && r.user_id !== userId)) {
+      throw new Error("Reminder not found");
+    }
     const updated = { ...r, ...updates };
     if (updates.is_completed && !updated.sent_at) {
       updated.sent_at = new Date().toISOString();
@@ -706,16 +710,20 @@ export class InMemoryDataStore implements DataStore {
     return updated;
   }
 
-  async getTodayReminders(userId: number, endOfDayIso: string): Promise<Reminder[]> {
+  async getTodayReminders(userId: number, endOfDayIso: string, startOfDayIso?: string): Promise<Reminder[]> {
     const endOfDayTime = new Date(endOfDayIso).getTime();
+    const startOfDayTime = startOfDayIso ? new Date(startOfDayIso).getTime() : -Infinity;
     return Array.from(this.reminders.values())
-      .filter(
-        (r) =>
+      .filter((r) => {
+        const ts = new Date(r.trigger_at).getTime();
+        return (
           r.user_id === userId &&
           !r.is_completed &&
           !r.is_cancelled &&
-          new Date(r.trigger_at).getTime() <= endOfDayTime
-      )
+          ts >= startOfDayTime &&
+          ts <= endOfDayTime
+        );
+      })
       .sort((a, b) => new Date(a.trigger_at).getTime() - new Date(b.trigger_at).getTime());
   }
 
@@ -756,6 +764,14 @@ export class InMemoryDataStore implements DataStore {
       created_at: existing?.created_at ?? now,
     });
     return true;
+  }
+
+  async releaseDailyBriefingClaim(userId: number, briefingDate: string): Promise<void> {
+    const key = `${userId}:${briefingDate}`;
+    const existing = this.scheduledBriefings.get(key);
+    if (existing && !existing.sent_at) {
+      existing.claimed_at = null;
+    }
   }
 
   async markDailyBriefingSent(userId: number, briefingDate: string, modelUsed?: string): Promise<void> {
@@ -811,5 +827,21 @@ export class InMemoryDataStore implements DataStore {
       error: error ?? null,
       created_at: new Date().toISOString(),
     });
+  }
+
+  async getActivityLogs(
+    eventType: string,
+    dateStr?: string
+  ): Promise<Array<{ created_at: string; payload: Json | null }>> {
+    return this.activityLogs
+      .filter((log) => {
+        if (log.event_type !== eventType) return false;
+        if (dateStr) {
+          const payload = log.payload as { date?: string } | null;
+          return payload?.date === dateStr;
+        }
+        return true;
+      })
+      .map((log) => ({ created_at: log.created_at, payload: log.payload }));
   }
 }

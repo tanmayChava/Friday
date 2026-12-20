@@ -33,7 +33,7 @@ describe("handleHistory command", () => {
 
     expect(ctx.reply).toHaveBeenCalled();
     expect(replies[0].text).toContain("Conversation History Search");
-    expect(replies[0].text).toContain("/history <query>");
+    expect(replies[0].text).toContain("/history &lt;query&gt;");
   });
 
   it("returns not found message when query has no matching messages", async () => {
@@ -70,11 +70,11 @@ describe("handleHistory command", () => {
 
     await handleHistory(ctx);
 
-    expect(replies.length).toBeGreaterThan(1); // 1 header + match cards
+    // Batched into a single concise HTML message instead of flooding separate replies
+    expect(replies.length).toBe(1);
     expect(replies[0].text).toContain('History Matches for "webhook"');
-
-    const cardTexts = replies.slice(1).map((r) => r.text);
-    expect(cardTexts.some((c) => c.includes("Webhook Setup"))).toBe(true);
-    expect(cardTexts.some((c) => c.includes("/api/webhook"))).toBe(true);
+    expect(replies[0].text).toContain("Webhook Setup");
+    expect(replies[0].text).toContain("/api/webhook");
+    expect(replies[0].options?.parse_mode).toBe("HTML");
   });
 });

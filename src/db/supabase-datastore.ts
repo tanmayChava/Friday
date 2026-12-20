@@ -70,6 +70,7 @@ export class SupabaseDataStore implements DataStore {
         .select("id")
         .eq("telegram_chat_id", chatId)
         .eq("is_active", true)
+        .gte("updated_at", cutoff)
         .order("updated_at", { ascending: false })
         .limit(1)
         .maybeSingle();
@@ -129,15 +130,18 @@ export class SupabaseDataStore implements DataStore {
     let conv: { telegram_chat_id: number; created_at: string } | null = null;
     let lastClearCreatedAt: string | null = null;
     try {
-      const { data: convRow } = await this.db
+      const { data: convRow, error: convErr } = await this.db
         .from("conversations")
         .select("telegram_chat_id, created_at")
         .eq("id", conversationId)
         .maybeSingle();
+      if (convErr) {
+        console.warn("[supabase-store] Failed to fetch conversation metadata:", convErr.message);
+      }
       conv = convRow ?? null;
 
       if (conv) {
-        const { data: lastClear } = await this.db
+        const { data: lastClear, error: clearErr } = await this.db
           .from("activity_logs")
           .select("created_at")
           .eq("event_type", "conversation_cleared")
@@ -145,6 +149,9 @@ export class SupabaseDataStore implements DataStore {
           .order("created_at", { ascending: false })
           .limit(1)
           .maybeSingle();
+        if (clearErr) {
+          console.warn("[supabase-store] Failed to fetch conversation_cleared log:", clearErr.message);
+        }
         lastClearCreatedAt = lastClear?.created_at ?? null;
       }
     } catch (err) {
@@ -167,7 +174,7 @@ export class SupabaseDataStore implements DataStore {
 
     if (error) {
       console.error("[supabase-store] Failed to fetch context messages:", error.message);
-      return [];
+      throw new Error(`Failed to fetch context messages: ${error.message}`);
     }
 
     const currentMessages = (data ?? []).reverse();
@@ -245,7 +252,7 @@ export class SupabaseDataStore implements DataStore {
       return [];
     }
 
-    // Fetch message counts for these conversations
+    // Fetch message counts using lightweight HEAD count queries (avoids downloading message rows)
     const convIds = convs.map((c) => c.id);
     const countMap = new Map<string, number>();
 
@@ -431,11 +438,12 @@ export class SupabaseDataStore implements DataStore {
     }
   }
 
-  async deleteSession(conversationId: string): Promise<void> {
-    const { error } = await this.db
-      .from("conversations")
-      .delete()
-      .eq("id", conversationId);
+  async deleteSession(conversationId: string, chatId?: number): Promise<void> {
+    let query = this.db.from("conversations").delete().eq("id", conversationId);
+    if (chatId !== undefined) {
+      query = query.eq("telegram_chat_id", chatId);
+    }
+    const { error } = await query;
 
     if (error) {
       throw new Error(`Failed to delete session: ${error.message}`);
@@ -512,18 +520,23 @@ export class SupabaseDataStore implements DataStore {
         const escapedWord = escapeSqlWildcards(qWords[0] ?? trimmed);
         msgQuery = msgQuery.ilike("content", `%${escapedWord}%`);
       } else {
-        const orFilter = qWords
-          .map((w) => {
-            const escaped = escapeSqlWildcards(w).replace(/"/g, '\\"');
-            return `content.ilike."%${escaped}%"`;
-          })
+        // Strip PostgREST filter syntax characters so user input cannot break or inject `.or()`
+        const safeWords = qWords
+          .map((w) => w.replace(/[,()"\\]/g, "").trim())
+          .filter((w) => w.length > 0);
+        if (safeWords.length === 0) {
+          continue;
+        }
+        const orFilter = safeWords
+          .map((w) => `content.ilike.*${escapeSqlWildcards(w)}*`)
           .join(",");
         msgQuery = msgQuery.or(orFilter);
       }
 
+      const batchLimit = Math.max(limit * 5, 50);
       const { data: messages, error: msgErr } = await msgQuery
         .order("created_at", { ascending: false })
-        .limit(limit);
+        .limit(batchLimit);
 
       if (msgErr) {
         console.warn("[supabase-store] History search failed:", msgErr.message);
@@ -635,7 +648,7 @@ export class SupabaseDataStore implements DataStore {
 
     if (error) {
       console.error("[supabase-store] Failed to delete messages:", error.message);
-      return 0;
+      throw new Error(`Failed to delete messages: ${error.message}`);
     }
     return count ?? 0;
   }
@@ -649,7 +662,7 @@ export class SupabaseDataStore implements DataStore {
 
     if (error) {
       console.error("[supabase-store] Failed to delete messages by IDs:", error.message);
-      return 0;
+      throw new Error(`Failed to delete messages by IDs: ${error.message}`);
     }
     return count ?? 0;
   }
@@ -663,7 +676,7 @@ export class SupabaseDataStore implements DataStore {
 
     if (error) {
       console.error("[supabase-store] Failed to mark messages compacted:", error.message);
-      return 0;
+      throw new Error(`Failed to mark messages compacted: ${error.message}`);
     }
     return count ?? 0;
   }
@@ -722,8 +735,8 @@ export class SupabaseDataStore implements DataStore {
     });
 
     if (error) {
-      console.warn("[supabase-store] match_memories RPC error:", error.message);
-      return [];
+      console.error("[supabase-store] match_memories RPC error:", error.message);
+      throw new Error(`match_memories RPC failed: ${error.message}`);
     }
     return (data ?? []) as Array<Memory & { similarity: number }>;
   }
@@ -733,13 +746,32 @@ export class SupabaseDataStore implements DataStore {
     query: string,
     limit: number
   ): Promise<Memory[]> {
-    const escapedQuery = escapeSqlWildcards(query);
-    const { data, error } = await this.db
+    const trimmed = query.trim();
+    if (!trimmed || limit <= 0) return [];
+    const tokens = trimmed
+      .toLowerCase()
+      .split(/\s+/)
+      .map((w) => w.replace(/[,()"\\]/g, "").trim())
+      .filter((w) => w.length >= 2)
+      .slice(0, 6);
+
+    let dbQuery = this.db
       .from("memories")
       .select()
       .eq("user_id", userId)
-      .eq("is_active", true)
-      .ilike("content", `%${escapedQuery}%`)
+      .eq("is_active", true);
+
+    if (tokens.length <= 1) {
+      const escapedQuery = escapeSqlWildcards(tokens[0] ?? trimmed);
+      dbQuery = dbQuery.ilike("content", `%${escapedQuery}%`);
+    } else {
+      const orFilter = tokens
+        .map((t) => `content.ilike.*${escapeSqlWildcards(t)}*`)
+        .join(",");
+      dbQuery = dbQuery.or(orFilter);
+    }
+
+    const { data, error } = await dbQuery
       .order("importance", { ascending: false })
       .order("created_at", { ascending: false })
       .limit(limit);
@@ -761,7 +793,8 @@ export class SupabaseDataStore implements DataStore {
       .in("id", supersededIds);
 
     if (error) {
-      console.warn("[supabase-store] Failed to mark memories superseded:", error.message);
+      console.error("[supabase-store] Failed to mark memories superseded:", error.message);
+      throw new Error(`Failed to mark memories superseded: ${error.message}`);
     }
   }
 
@@ -810,8 +843,12 @@ export class SupabaseDataStore implements DataStore {
     return all;
   }
 
-  async deleteMemory(memoryId: string): Promise<void> {
-    const { error } = await this.db.from("memories").delete().eq("id", memoryId);
+  async deleteMemory(memoryId: string, userId?: number): Promise<void> {
+    let query = this.db.from("memories").delete().eq("id", memoryId);
+    if (userId !== undefined) {
+      query = query.eq("user_id", userId);
+    }
+    const { error } = await query;
     if (error) {
       throw new Error(`Failed to delete memory: ${error.message}`);
     }
@@ -902,7 +939,9 @@ export class SupabaseDataStore implements DataStore {
       .eq("is_completed", false)
       .eq("is_cancelled", false)
       .is("sent_at", null)
-      .or(`lease_until.is.null,lease_until.lt.${nowIso}`);
+      .or(`lease_until.is.null,lease_until.lt.${nowIso}`)
+      .order("trigger_at", { ascending: true })
+      .limit(50);
 
     if (findError) {
       console.error("[supabase-store] Error fetching due reminders to claim:", findError.message);
@@ -955,17 +994,16 @@ export class SupabaseDataStore implements DataStore {
     return data;
   }
 
-  async updateReminder(id: string, updates: Partial<Reminder>): Promise<Reminder> {
+  async updateReminder(id: string, updates: Partial<Reminder>, userId?: number): Promise<Reminder> {
     const finalUpdates = { ...updates };
     if (updates.is_completed && !finalUpdates.sent_at) {
       finalUpdates.sent_at = new Date().toISOString();
     }
-    const { data, error } = await this.db
-      .from("reminders")
-      .update(finalUpdates)
-      .eq("id", id)
-      .select()
-      .single();
+    let query = this.db.from("reminders").update(finalUpdates).eq("id", id);
+    if (userId !== undefined) {
+      query = query.eq("user_id", userId);
+    }
+    const { data, error } = await query.select().single();
 
     if (error || !data) {
       throw new Error(`Failed to update reminder: ${error?.message ?? "unknown error"}`);
@@ -973,15 +1011,20 @@ export class SupabaseDataStore implements DataStore {
     return data;
   }
 
-  async getTodayReminders(userId: number, endOfDayIso: string): Promise<Reminder[]> {
-    const { data, error } = await this.db
+  async getTodayReminders(userId: number, endOfDayIso: string, startOfDayIso?: string): Promise<Reminder[]> {
+    let query = this.db
       .from("reminders")
       .select()
       .eq("user_id", userId)
       .eq("is_completed", false)
       .eq("is_cancelled", false)
-      .lte("trigger_at", endOfDayIso)
-      .order("trigger_at", { ascending: true });
+      .lte("trigger_at", endOfDayIso);
+
+    if (startOfDayIso) {
+      query = query.gte("trigger_at", startOfDayIso);
+    }
+
+    const { data, error } = await query.order("trigger_at", { ascending: true });
 
     if (error) {
       console.warn("[supabase-store] Error fetching today reminders:", error.message);
@@ -1027,6 +1070,11 @@ export class SupabaseDataStore implements DataStore {
       return true;
     }
 
+    // Only attempt stale-claim takeover on unique conflict; propagate real DB errors
+    if (insertError && insertError.code && insertError.code !== "23505") {
+      throw new Error(`Failed to claim daily briefing: ${insertError.message}`);
+    }
+
     // 2. If already exists, attempt atomic claim update where sent_at IS NULL and claimed_at expired
     const twoMinutesAgoIso = new Date(Date.now() - 120_000).toISOString();
     const { data: updated, error: updateError } = await this.db
@@ -1039,7 +1087,23 @@ export class SupabaseDataStore implements DataStore {
       .select()
       .maybeSingle();
 
-    return !updateError && Boolean(updated);
+    if (updateError) {
+      throw new Error(`Failed to update daily briefing claim: ${updateError.message}`);
+    }
+    return Boolean(updated);
+  }
+
+  async releaseDailyBriefingClaim(userId: number, briefingDate: string): Promise<void> {
+    const { error } = await this.db
+      .from("scheduled_briefings")
+      .update({ claimed_at: null })
+      .eq("user_id", userId)
+      .eq("briefing_date", briefingDate)
+      .is("sent_at", null);
+
+    if (error) {
+      console.warn("[supabase-store] Failed to release daily briefing claim:", error.message);
+    }
   }
 
   async markDailyBriefingSent(userId: number, briefingDate: string, modelUsed?: string): Promise<void> {
@@ -1126,5 +1190,28 @@ export class SupabaseDataStore implements DataStore {
     } catch (err) {
       console.error("[supabase-store] Failed to insert activity log:", err);
     }
+  }
+
+  async getActivityLogs(
+    eventType: string,
+    dateStr?: string
+  ): Promise<Array<{ created_at: string; payload: Json | null }>> {
+    let query = this.db
+      .from("activity_logs")
+      .select("created_at, payload")
+      .eq("event_type", eventType)
+      .order("created_at", { ascending: false })
+      .limit(500);
+
+    if (dateStr) {
+      query = query.contains("payload", { date: dateStr });
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      console.warn("[supabase-store] Failed to read activity logs:", error.message);
+      return [];
+    }
+    return data ?? [];
   }
 }

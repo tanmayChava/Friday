@@ -31,9 +31,9 @@ describe("handleStatus command", () => {
     await handleStatus(ctx);
 
     expect(ctx.reply).toHaveBeenCalled();
-    expect(sentMessage).toContain("• **Fallbacks**: Groq (Not Configured), OpenAI (Not Configured)");
-    expect(sentMessage).toContain("• **AI Provider**: `gemini`");
-    expect(sentMessage).toContain("• **Status**: 🟢 All Systems Operational");
+    expect(sentMessage).toContain("• <b>Fallbacks</b>: Groq (Not Configured), OpenAI (Not Configured)");
+    expect(sentMessage).toContain("• <b>AI Provider</b>: <code>gemini</code>");
+    expect(sentMessage).toContain("• <b>Status</b>: 🟢 All Systems Operational");
   });
 
   it("reports fallbacks as Ready when respective API keys are present", async () => {
@@ -53,7 +53,7 @@ describe("handleStatus command", () => {
 
     await handleStatus(ctx);
 
-    expect(sentMessage).toContain("• **Fallbacks**: Groq (Ready), OpenAI (Ready)");
+    expect(sentMessage).toContain("• <b>Fallbacks</b>: Groq (Ready), OpenAI (Ready)");
   });
 
   it("reports correct model label when provider is groq", async () => {
@@ -74,8 +74,8 @@ describe("handleStatus command", () => {
 
     await handleStatus(ctx);
 
-    expect(sentMessage).toContain("• **AI Provider**: `groq` (llama-3.3-70b-versatile)");
-    expect(sentMessage).toContain("• **Fallbacks**: Groq (Ready), OpenAI (Not Configured)");
+    expect(sentMessage).toContain("• <b>AI Provider</b>: <code>groq</code> (llama-3.3-70b-versatile)");
+    expect(sentMessage).toContain("• <b>Fallbacks</b>: Groq (Ready), OpenAI (Not Configured)");
   });
 
   it("reports degraded status if database throws an error", async () => {
@@ -112,7 +112,7 @@ describe("handleStatus command", () => {
     } as unknown as Context;
 
     await handleStatus(ctx);
-    expect(sentMessage).toContain("• **AI Provider**: `openai` (gpt-4.1)");
+    expect(sentMessage).toContain("• <b>AI Provider</b>: <code>openai</code> (gpt-4.1)");
 
     setEnv({
       ...env(),
@@ -121,6 +121,6 @@ describe("handleStatus command", () => {
     });
 
     await handleStatus(ctx);
-    expect(sentMessage).toContain("• **AI Provider**: `gemini` (gemini-3.5-flash-lite)");
+    expect(sentMessage).toContain("• <b>AI Provider</b>: <code>gemini</code> (gemini-3.5-flash-lite)");
   });
 });

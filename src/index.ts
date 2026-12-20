@@ -1,47 +1,93 @@
-import crypto from "node:crypto";
 import { validateEnv } from "./config/env.js";
 import { createBot } from "./bot/bot.js";
 import { initScheduler } from "./services/scheduler.service.js";
-import { startHealthServer } from "./health.js";
+import {
+  startHealthServer,
+  setHealthShuttingDown,
+  waitForHealthServerReady,
+} from "./health.js";
 import { webhookCallback } from "grammy";
 import { setAlertDispatcher } from "./services/alert.service.js";
+import { redactSecrets, stripHtmlTags } from "./utils/sanitize.js";
+
+const MAX_TELEGRAM_LENGTH = 4096;
+const WEBHOOK_DEDUP_TTL_MS = 10 * 60_000;
+const WEBHOOK_DEDUP_MAX_SIZE = 500;
+const WEBHOOK_TIMEOUT_MS = 55_000;
+
+function truncateForTelegram(text: string): string {
+  if (text.length <= MAX_TELEGRAM_LENGTH) return text;
+  return `${text.slice(0, MAX_TELEGRAM_LENGTH - 32)}\n... [truncated]`;
+}
+
+/**
+ * Bounded TTL cache for Telegram update_id deduplication in webhook mode.
+ */
+function createUpdateIdDeduplicator() {
+  const seen = new Map<number, number>();
+  return {
+    isDuplicate(updateId: number): boolean {
+      const now = Date.now();
+      for (const [id, ts] of seen) {
+        if (now - ts > WEBHOOK_DEDUP_TTL_MS) {
+          seen.delete(id);
+        } else {
+          break;
+        }
+      }
+      if (seen.has(updateId)) {
+        return true;
+      }
+      seen.set(updateId, now);
+      if (seen.size > WEBHOOK_DEDUP_MAX_SIZE) {
+        const oldestKey = seen.keys().next().value;
+        if (oldestKey !== undefined) {
+          seen.delete(oldestKey);
+        }
+      }
+      return false;
+    },
+  };
+}
 
 async function main() {
   console.log("🚀 Initializing FRIDAY AI Assistant...");
 
+  // 0. Guard against silent crashes / unhandled promise rejections
+  process.on("unhandledRejection", (reason) => {
+    const msg = reason instanceof Error ? reason.stack ?? reason.message : String(reason);
+    console.error("[process] Unhandled rejection:", redactSecrets(msg));
+  });
+  process.on("uncaughtException", (err) => {
+    console.error("[process] Uncaught exception:", redactSecrets(err.stack ?? err.message));
+    process.exit(1);
+  });
+
   // 1. Validate environment configuration (fail fast)
   const envConfig = validateEnv();
 
-  // 2. Initialize Telegram Bot
+  // 2. Start health check server FIRST so cloud probes pass during init and bind errors fail fast
+  const { app: healthApp, server: healthServer } = startHealthServer();
+  await waitForHealthServerReady(healthServer);
+
+  // 3. Initialize Telegram Bot
   const bot = createBot();
 
-  // 3. Connect alert dispatcher for critical rate-limited Telegram alerts (Item 6)
-  setAlertDispatcher({
-    async sendAlert(message: string) {
-      await bot.api
-        .sendMessage(envConfig.TELEGRAM_ALLOWED_USER_ID, message, {
-          parse_mode: "Markdown",
-        })
-        .catch(async () => {
-          await bot.api.sendMessage(envConfig.TELEGRAM_ALLOWED_USER_ID, message);
-        });
-    },
-  });
-
-  // 4. Initialize background scheduler (reminders & daily briefing)
-  const scheduler = await initScheduler(bot);
-
-  // 5. Start health check server
-  const { app: healthApp, server: healthServer } = startHealthServer();
-
-  // Graceful shutdown handler (after healthServer is created so in-flight HTTP/webhook turns drain cleanly)
+  // 4. Register graceful shutdown handlers before async scheduler initialization
+  let scheduler: Awaited<ReturnType<typeof initScheduler>> | undefined;
   let isShuttingDown = false;
   const handleShutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    setHealthShuttingDown(true);
     console.log(`\n🛑 Received ${signal}. Shutting down FRIDAY gracefully...`);
     try {
-      scheduler.stop();
+      if (scheduler) {
+        scheduler.stop();
+        if (typeof scheduler.drain === "function") {
+          await scheduler.drain(8_000);
+        }
+      }
       if (!envConfig.WEBHOOK_URL) {
         await bot.stop();
       }
@@ -60,7 +106,7 @@ async function main() {
       console.log("👋 FRIDAY shut down safely.");
       process.exit(0);
     } catch (err) {
-      console.error("Error during shutdown:", err);
+      console.error("Error during shutdown:", redactSecrets(err instanceof Error ? err.message : String(err)));
       process.exit(1);
     }
   };
@@ -68,23 +114,38 @@ async function main() {
   process.on("SIGINT", () => void handleShutdown("SIGINT"));
   process.on("SIGTERM", () => void handleShutdown("SIGTERM"));
 
-  // 6. Start bot in Webhook or Long Polling mode
+  // 5. Connect alert dispatcher for critical rate-limited Telegram alerts
+  setAlertDispatcher({
+    async sendAlert(message: string) {
+      const safeHtml = truncateForTelegram(redactSecrets(message));
+      await bot.api
+        .sendMessage(envConfig.TELEGRAM_ALLOWED_USER_ID, safeHtml, {
+          parse_mode: "HTML",
+        })
+        .catch(async () => {
+          await bot.api.sendMessage(
+            envConfig.TELEGRAM_ALLOWED_USER_ID,
+            truncateForTelegram(stripHtmlTags(safeHtml))
+          );
+        });
+    },
+  });
+
+  // 6. Initialize background scheduler (reminders & daily briefing)
+  scheduler = await initScheduler(bot);
+
+  // 7. Start bot in Webhook or Long Polling mode
   if (envConfig.WEBHOOK_URL) {
     console.log(`🌐 Configuring Webhook mode with URL: ${envConfig.WEBHOOK_URL}`);
     const webhookPath = "/telegram-webhook";
-
     const webhookSecret = envConfig.TELEGRAM_WEBHOOK_SECRET;
+    const deduplicator = createUpdateIdDeduplicator();
 
+    // Deduplicate retried Telegram webhook deliveries before invoking grammY
     healthApp.use(webhookPath, (req, res, next) => {
-      const secretHeader = req.header("x-telegram-bot-api-secret-token");
-      if (!secretHeader || !webhookSecret) {
-        res.status(401).send("Unauthorized");
-        return;
-      }
-      const headerBuf = Buffer.from(secretHeader);
-      const secretBuf = Buffer.from(webhookSecret);
-      if (headerBuf.length !== secretBuf.length || !crypto.timingSafeEqual(headerBuf, secretBuf)) {
-        res.status(401).send("Unauthorized");
+      const updateId = req.body?.update_id;
+      if (typeof updateId === "number" && deduplicator.isDuplicate(updateId)) {
+        res.status(200).send("OK");
         return;
       }
       next();
@@ -94,9 +155,8 @@ async function main() {
       webhookPath,
       webhookCallback(bot, "express", {
         secretToken: webhookSecret,
-        // Exceed AssistantEngine's 60s timeout and return HTTP 200 on timeout to prevent
-        // Express 4 unhandled rejections and Telegram update replay storms.
-        timeoutMilliseconds: 70_000,
+        // Stay below Telegram/proxy ~60s delivery timeout to prevent replay storms
+        timeoutMilliseconds: WEBHOOK_TIMEOUT_MS,
         onTimeout: "return",
       })
     );
@@ -119,15 +179,18 @@ async function main() {
           );
           await bot.api.deleteWebhook({ drop_pending_updates: false });
         } else {
-          console.warn(
-            `⚠️ Active webhook detected at "${webhookInfo.url}". ` +
-              `Refusing to delete webhook during dev polling to protect production deployment. ` +
-              `Set FORCE_DELETE_WEBHOOK=true if you intentionally want to delete the production webhook.`
+          throw new Error(
+            `Active webhook detected at "${webhookInfo.url}". Refusing to start Long Polling ` +
+              `because Telegram will reject it with 409 Conflict. Set WEBHOOK_URL for webhook mode ` +
+              `or FORCE_DELETE_WEBHOOK=true to intentionally remove the webhook.`
           );
         }
       }
     } catch (err) {
-      console.warn("⚠️ Could not check/clear existing webhook before polling:", err);
+      if (err instanceof Error && err.message.includes("Refusing to start Long Polling")) {
+        throw err;
+      }
+      console.warn("⚠️ Could not check/clear existing webhook before polling:", redactSecrets(err instanceof Error ? err.message : String(err)));
     }
     await bot.start({
       allowed_updates: ["message", "callback_query"],
@@ -139,6 +202,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("💥 Fatal error during FRIDAY startup:", err);
+  console.error("💥 Fatal error during FRIDAY startup:", redactSecrets(err instanceof Error ? err.stack ?? err.message : String(err)));
   process.exit(1);
 });

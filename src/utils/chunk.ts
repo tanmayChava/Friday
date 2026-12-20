@@ -1,28 +1,36 @@
 /**
- * Detects if the given text ends inside an unclosed markdown code fence (```).
- * If inside, returns the language identifier of the active code fence.
- * If not inside, returns null.
+ * Detects if the given text ends inside an unclosed markdown code fence (``` or ~~~).
+ * If inside, returns `{ marker, lang }` for the active code fence; otherwise null.
  */
-export function getOpenCodeFence(text: string): string | null {
-  const fenceRegex = /^\s*```([a-zA-Z0-9_-]*)/gm;
+interface OpenFenceInfo {
+  marker: string;
+  lang: string;
+}
+
+function getOpenCodeFenceInfo(text: string): OpenFenceInfo | null {
+  const fenceRegex = /^[ \t]*(`{3,}|~{3,})([a-zA-Z0-9_+-]*)[ \t]*$/gm;
   let match: RegExpExecArray | null;
-  let isOpen = false;
-  let currentLang = "";
+  let active: OpenFenceInfo | null = null;
 
   while ((match = fenceRegex.exec(text)) !== null) {
-    if (!isOpen) {
-      isOpen = true;
-      currentLang = match[1] || "";
-    } else {
-      isOpen = false;
-      currentLang = "";
+    const marker = match[1];
+    const lang = match[2] || "";
+    if (!active) {
+      active = { marker, lang };
+    } else if (marker[0] === active.marker[0] && marker.length >= active.marker.length && lang === "") {
+      active = null;
     }
   }
 
-  return isOpen ? currentLang : null;
+  return active;
 }
 
-const FENCE_CLOSE = "\n```";
+export function getOpenCodeFence(text: string): string | null {
+  const info = getOpenCodeFenceInfo(text);
+  return info ? info.lang : null;
+}
+
+const DEFAULT_FENCE_CLOSE = "\n```";
 
 interface SplitPoint {
   cutIndex: number;
@@ -56,7 +64,11 @@ function applySplit(
   const split = findSplitPoint(remaining.slice(0, limit), allowNewlineSplits);
   const chunk = remaining.slice(0, split.cutIndex);
   let nextRemaining = remaining.slice(split.cutIndex + split.skipCount);
-  if (split.boundaryType === "paragraph" || split.boundaryType === "line") {
+  // Preserve leading indentation inside open code blocks
+  if (
+    (split.boundaryType === "paragraph" || split.boundaryType === "line") &&
+    getOpenCodeFenceInfo(chunk) === null
+  ) {
     nextRemaining = nextRemaining.trimStart();
   }
   return { chunk, nextRemaining };
@@ -72,7 +84,8 @@ function applySplit(
  *
  * Ensures that if a chunk boundary falls inside a markdown code block,
  * the code block is cleanly closed at the end of the chunk and reopened
- * at the beginning of the next chunk without exceeding `maxLength`.
+ * at the beginning of the next chunk without exceeding `maxLength`, while
+ * preserving code indentation.
  */
 export function chunkMessage(text: string, maxLength = 4000): string[] {
   if (!text || text.length === 0) {
@@ -94,31 +107,34 @@ export function chunkMessage(text: string, maxLength = 4000): string[] {
     let { chunk, nextRemaining } = applySplit(remaining, maxLength);
 
     // Check if chunk ends inside an open code fence
-    let openLang = getOpenCodeFence(chunk);
-    if (openLang !== null && maxLength > FENCE_CLOSE.length) {
-      const fenceBudget = maxLength - FENCE_CLOSE.length;
-      // Reserve space for the closing fence so the final chunk never exceeds maxLength
-      if (chunk.length > fenceBudget) {
-        ({ chunk, nextRemaining } = applySplit(remaining, fenceBudget));
-        openLang = getOpenCodeFence(chunk);
-      }
-
-      if (openLang !== null) {
-        let reopenPrefix = "```" + openLang + "\n";
-        // Avoid splitting right after the opening fence line with zero content consumed
-        if (reopenPrefix.length + nextRemaining.length >= remaining.length) {
-          ({ chunk, nextRemaining } = applySplit(remaining, fenceBudget, false));
-          openLang = getOpenCodeFence(chunk);
-          reopenPrefix = openLang !== null ? "```" + openLang + "\n" : "";
+    let openFence = getOpenCodeFenceInfo(chunk);
+    if (openFence !== null) {
+      let fenceClose = `\n${openFence.marker}`;
+      if (maxLength > fenceClose.length) {
+        const fenceBudget = maxLength - fenceClose.length;
+        // Reserve space for the closing fence so the final chunk never exceeds maxLength
+        if (chunk.length > fenceBudget) {
+          ({ chunk, nextRemaining } = applySplit(remaining, fenceBudget));
+          openFence = getOpenCodeFenceInfo(chunk);
+          fenceClose = openFence ? `\n${openFence.marker}` : DEFAULT_FENCE_CLOSE;
         }
 
-        if (
-          openLang !== null &&
-          chunk.length + FENCE_CLOSE.length <= maxLength &&
-          reopenPrefix.length + nextRemaining.length < remaining.length
-        ) {
-          chunk = chunk + FENCE_CLOSE;
-          nextRemaining = reopenPrefix + nextRemaining;
+        if (openFence !== null) {
+          let reopenPrefix = `${openFence.marker}${openFence.lang}\n`;
+          // Avoid splitting right after the opening fence line with zero content consumed
+          if (reopenPrefix.length + nextRemaining.length >= remaining.length) {
+            ({ chunk, nextRemaining } = applySplit(remaining, Math.max(1, maxLength - fenceClose.length), false));
+            openFence = getOpenCodeFenceInfo(chunk);
+            fenceClose = openFence ? `\n${openFence.marker}` : DEFAULT_FENCE_CLOSE;
+            reopenPrefix = openFence ? `${openFence.marker}${openFence.lang}\n` : "";
+          }
+
+          if (openFence !== null && chunk.length + fenceClose.length <= maxLength) {
+            chunk = chunk + fenceClose;
+            if (reopenPrefix.length + nextRemaining.length < remaining.length) {
+              nextRemaining = reopenPrefix + nextRemaining;
+            }
+          }
         }
       }
     }

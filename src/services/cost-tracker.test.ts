@@ -91,4 +91,27 @@ describe("CostTrackerService", () => {
       setEnv(originalEnv);
     }
   });
+
+  it("retries 80% warning alert if initial dispatch returns false", async () => {
+    const alertSpy = vi
+      .spyOn(alertService, "sendCriticalAlert")
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+    const cap = env().DAILY_LLM_CALL_CAP;
+    const threshold = Math.ceil(cap * 0.8);
+
+    for (let i = 0; i < threshold; i++) {
+      await checkAndIncrementUsage("llm");
+    }
+    expect(alertSpy).toHaveBeenCalledTimes(1);
+
+    // Because first alert returned false, next call retries the warning
+    await checkAndIncrementUsage("llm");
+    expect(alertSpy).toHaveBeenCalledTimes(2);
+
+    // After succeeding once, subsequent calls do not repeat the warning
+    alertSpy.mockClear();
+    await checkAndIncrementUsage("llm");
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
 });

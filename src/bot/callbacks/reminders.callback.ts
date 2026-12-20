@@ -1,6 +1,7 @@
 import type { Bot } from "grammy";
 import { env } from "../../config/env.js";
 import type { ProactiveScheduler } from "../../services/scheduler.service.js";
+import { escapeHtml } from "../../utils/sanitize.js";
 
 export function registerReminderCallbacks(bot: Bot, scheduler: ProactiveScheduler): void {
   bot.callbackQuery(/^snooze:([a-f0-9-]+):(\d+)$/i, async (ctx) => {
@@ -20,13 +21,13 @@ export function registerReminderCallbacks(bot: Bot, scheduler: ProactiveSchedule
       });
       await ctx
         .editMessageText(
-          `⏰ **Snoozed**: ${reminder.message}\nNew time: \`${timeStr}\``,
-          { parse_mode: "Markdown" }
+          `⏰ <b>Snoozed</b>: ${escapeHtml(reminder.message)}\nNew time: <code>${escapeHtml(timeStr)}</code>`,
+          { parse_mode: "HTML" }
         )
         .catch(async () => {
-          await ctx.editMessageText(
-            `⏰ Snoozed: ${reminder.message}\nNew time: ${timeStr}`
-          );
+          await ctx
+            .editMessageText(`⏰ Snoozed: ${reminder.message}\nNew time: ${timeStr}`)
+            .catch(() => {});
         });
     } catch (err) {
       console.error("[bot:snooze] Error snoozing reminder:", err);
@@ -42,11 +43,11 @@ export function registerReminderCallbacks(bot: Bot, scheduler: ProactiveSchedule
 
       await ctx.answerCallbackQuery({ text: "Reminder cancelled." });
       await ctx
-        .editMessageText("❌ **Reminder cancelled.**", {
-          parse_mode: "Markdown",
+        .editMessageText("❌ <b>Reminder cancelled.</b>", {
+          parse_mode: "HTML",
         })
         .catch(async () => {
-          await ctx.editMessageText("❌ Reminder cancelled.");
+          await ctx.editMessageText("❌ Reminder cancelled.").catch(() => {});
         });
     } catch (err) {
       console.error("[bot:cancel] Error cancelling reminder:", err);

@@ -1,7 +1,7 @@
 import type { BotError, Context } from "grammy";
 import { getDataStore } from "../../db/datastore-provider.js";
 import { env } from "../../config/env.js";
-import { redactSecrets } from "../../utils/sanitize.js";
+import { escapeHtml, redactSecrets } from "../../utils/sanitize.js";
 
 /**
  * Global error handler for grammY bot.
@@ -33,11 +33,11 @@ export async function errorHandler(err: BotError<Context>): Promise<void> {
 
   // Notify user if it's the whitelisted owner
   if (userId === env().TELEGRAM_ALLOWED_USER_ID) {
-    const errDetail = redactSecrets(error instanceof Error ? error.message : String(error));
+    const errDetail = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 1200);
     try {
       await ctx.reply(
-        `⚠️ **Apologies, Boss.** Encountered an internal glitch processing that request:\n\`${errDetail}\`\n\nDiagnostics have been logged.`,
-        { parse_mode: "Markdown" }
+        `⚠️ <b>Apologies, Boss.</b> Encountered an internal glitch processing that request:\n<code>${escapeHtml(errDetail)}</code>\n\nDiagnostics have been logged.`,
+        { parse_mode: "HTML" }
       );
     } catch {
       try {

@@ -9,8 +9,10 @@ import {
   getTargetTimeISO,
   getPreviousDateTargetTimeISO,
 } from "../utils/time.js";
-import { chunkMessage } from "../utils/chunk.js";
+import { chunkMarkdownAsHtml, withTelegramRetry } from "../utils/telegram.js";
+import { escapeHtml, stripHtmlTags } from "../utils/sanitize.js";
 import { runFactCompaction } from "./compaction.service.js";
+import { setCostTrackerStore, hydrateDailyUsageFromStore } from "./cost-tracker.service.js";
 import {
   snoozeReminderAction,
   cancelReminderAction,
@@ -30,7 +32,7 @@ export interface NotificationDispatcher {
   sendMessage(
     chatId: number,
     text: string,
-    options?: { buttons?: NotificationButton[] }
+    options?: { buttons?: NotificationButton[]; parseMode?: "HTML" | "Markdown" }
   ): Promise<void>;
 }
 
@@ -40,7 +42,7 @@ export class TelegramDispatcher implements NotificationDispatcher {
   async sendMessage(
     chatId: number,
     text: string,
-    options?: { buttons?: NotificationButton[] }
+    options?: { buttons?: NotificationButton[]; parseMode?: "HTML" | "Markdown" }
   ): Promise<void> {
     let replyMarkup: InlineKeyboard | undefined;
     if (options?.buttons && options.buttons.length > 0) {
@@ -50,24 +52,35 @@ export class TelegramDispatcher implements NotificationDispatcher {
       }
     }
 
-    const chunks = chunkMessage(text, 4000);
-    const messageChunks = chunks.length > 0 ? chunks : [text];
+    const messageChunks =
+      options?.parseMode === "HTML"
+        ? text.length <= 4000
+          ? [text]
+          : chunkMarkdownAsHtml(stripHtmlTags(text))
+        : chunkMarkdownAsHtml(text);
+    const finalChunks = messageChunks.length > 0 ? messageChunks : [text];
 
-    for (let i = 0; i < messageChunks.length; i++) {
-      const chunk = messageChunks[i];
-      const isLastChunk = i === messageChunks.length - 1;
+    for (let i = 0; i < finalChunks.length; i++) {
+      const chunk = finalChunks[i];
+      const isLastChunk = i === finalChunks.length - 1;
       const currentMarkup = isLastChunk ? replyMarkup : undefined;
 
       try {
-        await this.bot.api.sendMessage(chatId, chunk, {
-          parse_mode: "Markdown",
-          reply_markup: currentMarkup,
-        });
+        await withTelegramRetry(() =>
+          this.bot.api.sendMessage(chatId, chunk, {
+            parse_mode: "HTML",
+            reply_markup: currentMarkup,
+            link_preview_options: { is_disabled: true },
+          })
+        );
       } catch {
-        // Fallback without Markdown parsing if special characters fail
-        await this.bot.api.sendMessage(chatId, chunk, {
-          reply_markup: currentMarkup,
-        });
+        // Fallback without HTML parsing if formatting fails
+        await withTelegramRetry(() =>
+          this.bot.api.sendMessage(chatId, stripHtmlTags(chunk).slice(0, 4096), {
+            reply_markup: currentMarkup,
+            link_preview_options: { is_disabled: true },
+          })
+        );
       }
     }
   }
@@ -118,10 +131,43 @@ export class ProactiveScheduler {
   private briefingCron: Cron | null = null;
   private currentBriefingTime: string = "07:00";
   private isCheckingReminders = false;
+  private activeTasks = new Set<Promise<unknown>>();
 
   constructor(options: ProactiveSchedulerOptions = {}) {
     this.store = options.store ?? getDataStore();
     this.dispatcher = options.dispatcher ?? null;
+    try {
+      this.currentBriefingTime = parseTimeString(env().BRIEFING_TIME);
+    } catch {
+      this.currentBriefingTime = "07:00";
+    }
+  }
+
+  private trackTask<T>(promise: Promise<T>): Promise<T> {
+    this.activeTasks.add(promise);
+    void promise.finally(() => {
+      this.activeTasks.delete(promise);
+    });
+    return promise;
+  }
+
+  /**
+   * Waits for in-flight reminder, briefing, and compaction tasks to finish during shutdown.
+   */
+  async drain(timeoutMs = 8_000): Promise<void> {
+    if (this.activeTasks.size === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled([...this.activeTasks]),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   setDispatcher(dispatcher: NotificationDispatcher): void {
@@ -131,18 +177,26 @@ export class ProactiveScheduler {
   async start(): Promise<void> {
     const timezone = env().USER_TIMEZONE;
 
+    // 0. Wire persistent usage tracker store and hydrate today's totals
+    setCostTrackerStore(this.store);
+    await hydrateDailyUsageFromStore(this.store);
+
     // 1. Minute-by-minute reminder poller with explicit timezone
     this.reminderCron = new Cron("* * * * *", { timezone }, () => {
-      void this.checkDueReminders().catch((err) =>
-        console.error("[scheduler] Unhandled error in reminder poller:", err)
+      void this.trackTask(
+        this.checkDueReminders().catch((err) =>
+          console.error("[scheduler] Unhandled error in reminder poller:", err)
+        )
       );
     });
 
     // 2. Daily fact compaction at 3 AM (ADR-0006)
     this.compactionCron = new Cron("0 3 * * *", { timezone }, () => {
       console.log("[scheduler] Starting daily fact compaction...");
-      void runFactCompaction(this.store, undefined, { softDelete: true }).catch((err) =>
-        console.error("[scheduler] Fact compaction failed:", err)
+      void this.trackTask(
+        runFactCompaction(this.store, undefined, { softDelete: true }).catch((err) =>
+          console.error("[scheduler] Fact compaction failed:", err)
+        )
       );
     });
 
@@ -150,9 +204,9 @@ export class ProactiveScheduler {
     const savedTime = await this.fetchSavedBriefingTime();
     this.scheduleBriefingCron(savedTime);
 
-    // 4. On startup: check if today's briefing was missed within grace period
+    // 4. On startup: check if today's briefing was missed within grace period (reuse savedTime)
     try {
-      await this.checkMissedBriefing();
+      await this.checkMissedBriefing(savedTime);
     } catch (missedErr) {
       console.error("[scheduler] Error during startup missed briefing check:", missedErr);
     }
@@ -164,9 +218,9 @@ export class ProactiveScheduler {
    * Checks if today's briefing was missed due to downtime / restart,
    * and sends it if the scheduled time passed less than BRIEFING_MISSED_GRACE_PERIOD_MINUTES ago.
    */
-  async checkMissedBriefing(): Promise<boolean> {
+  async checkMissedBriefing(savedTimeOverride?: string): Promise<boolean> {
     const { TELEGRAM_ALLOWED_USER_ID, USER_TIMEZONE, BRIEFING_MISSED_GRACE_PERIOD_MINUTES } = env();
-    const savedTime = await this.fetchSavedBriefingTime();
+    const savedTime = savedTimeOverride ?? (await this.fetchSavedBriefingTime());
 
     const now = new Date();
     const todayDateStr = now.toLocaleDateString("en-CA", { timeZone: USER_TIMEZONE });
@@ -221,12 +275,16 @@ export class ProactiveScheduler {
       const claimed = await this.store.claimDueReminders(now, 120_000);
 
       let processed = 0;
-      for (const reminder of claimed) {
+      const DISPATCH_BATCH_SIZE = 5;
+
+      const deliverOne = async (reminder: Reminder): Promise<boolean> => {
+        let messageSent = false;
         try {
-          await this.dispatcher.sendMessage(
+          await this.dispatcher!.sendMessage(
             reminder.telegram_chat_id,
-            `⏰ **Reminder**\n\n${reminder.message}`,
+            `⏰ <b>Reminder</b>\n\n${escapeHtml(reminder.message)}`,
             {
+              parseMode: "HTML",
               buttons: [
                 { text: "⏰ +15m", data: `snooze:${reminder.id}:15` },
                 { text: "⏰ +1h", data: `snooze:${reminder.id}:60` },
@@ -234,6 +292,7 @@ export class ProactiveScheduler {
               ],
             }
           );
+          messageSent = true;
 
           if (reminder.is_recurring && reminder.cron_expression) {
             let nextRun: Date | null = null;
@@ -252,7 +311,6 @@ export class ProactiveScheduler {
               await this.store.updateReminder(reminder.id, {
                 trigger_at: nextRun.toISOString(),
                 lease_until: null,
-                // Reset per-occurrence retry counter so lifetime deliveries don't exhaust future retries
                 delivery_attempts: 0,
               });
             } else {
@@ -268,9 +326,17 @@ export class ProactiveScheduler {
               lease_until: null,
             });
           }
-          processed++;
+          return true;
         } catch (err) {
           console.error("[scheduler] Failed to deliver reminder:", reminder.id, err);
+          if (messageSent) {
+            // Avoid silently re-delivering an already-sent reminder in a loop; alert operator
+            await sendCriticalAlert("scheduler_failed", err, {
+              job: "updateReminderAfterSend",
+              reminderId: reminder.id,
+            });
+            return true;
+          }
           const attempts = reminder.delivery_attempts ?? 1;
           if (attempts >= MAX_DELIVERY_ATTEMPTS) {
             console.warn(
@@ -287,8 +353,32 @@ export class ProactiveScheduler {
                 cancelErr
               );
             }
+            await sendCriticalAlert("scheduler_failed", err, {
+              job: "reminderPermanentlyCancelled",
+              reminderId: reminder.id,
+              message: reminder.message.slice(0, 200),
+              attempts,
+            });
+          } else if (attempts >= 2) {
+            // Progressive retry backoff (4m, 6m, 8m) so failing reminders don't hammer Telegram every 2m
+            const backoffLeaseMs = Math.min(attempts * 2 * 60_000, 15 * 60_000);
+            try {
+              await this.store.updateReminder(reminder.id, {
+                lease_until: new Date(Date.now() + backoffLeaseMs).toISOString(),
+              });
+            } catch (backoffErr) {
+              console.warn(`[scheduler] Failed to extend retry backoff lease for ${reminder.id}:`, backoffErr);
+            }
           }
-          // Otherwise: keep lease_until intact so it will retry after lease expires
+          return false;
+        }
+      };
+
+      for (let i = 0; i < claimed.length; i += DISPATCH_BATCH_SIZE) {
+        const batch = claimed.slice(i, i + DISPATCH_BATCH_SIZE);
+        const results = await Promise.all(batch.map(deliverOne));
+        for (const ok of results) {
+          if (ok) processed++;
         }
       }
       return processed;
@@ -323,11 +413,14 @@ export class ProactiveScheduler {
       return false;
     }
 
+    let briefingSent = false;
     try {
       const endOfDayIso = getEndOfDayISO(USER_TIMEZONE);
+      const startOfDayIso = getTargetTimeISO("00:00", USER_TIMEZONE);
       const todayReminders = await this.store.getTodayReminders(
         TELEGRAM_ALLOWED_USER_ID,
-        endOfDayIso
+        endOfDayIso,
+        startOfDayIso
       );
 
       const now = new Date().toLocaleString("en-IN", {
@@ -340,14 +433,14 @@ export class ProactiveScheduler {
 
       const liveSnapshot = await fetchBriefingSnapshot(USER_TIMEZONE);
 
-      let briefing = `☀️ ${now}\n\n📰 *Today's Intelligence Briefing*\n\n`;
+      let briefing = `☀️ ${now}\n\n📰 **Today's Intelligence Briefing**\n\n`;
 
       if (liveSnapshot) {
         briefing += `${liveSnapshot}\n\n`;
       }
 
       if (todayReminders.length > 0) {
-        briefing += `📋 *Today's Reminders (${todayReminders.length})*\n`;
+        briefing += `📋 **Today's Reminders (${todayReminders.length})**\n`;
         for (const r of todayReminders) {
           const time = new Date(r.trigger_at).toLocaleTimeString("en-IN", {
             timeZone: USER_TIMEZONE,
@@ -357,7 +450,7 @@ export class ProactiveScheduler {
           briefing += `  • ${time} — ${r.message}\n`;
         }
       } else {
-        briefing += `📋 *Reminders:* None scheduled for today.\n`;
+        briefing += `📋 **Reminders:** None scheduled for today.\n`;
       }
 
       // If scheduled briefing used a fallback model, add a note at the end (Item 5)
@@ -369,10 +462,14 @@ export class ProactiveScheduler {
       }
 
       await this.dispatcher.sendMessage(TELEGRAM_ALLOWED_USER_ID, briefing.trim());
+      briefingSent = true;
       await this.store.markDailyBriefingSent(TELEGRAM_ALLOWED_USER_ID, targetDateStr, options.modelOverride);
       return true;
     } catch (err) {
       console.error("[scheduler] Failed to send daily briefing:", err);
+      if (!briefingSent && typeof this.store.releaseDailyBriefingClaim === "function") {
+        await this.store.releaseDailyBriefingClaim(TELEGRAM_ALLOWED_USER_ID, targetDateStr).catch(() => {});
+      }
       await sendCriticalAlert("scheduler_failed", err, { job: "sendDailyBriefing", date: targetDateStr });
       return false;
     }

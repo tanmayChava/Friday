@@ -87,7 +87,7 @@ describe("Bot Callbacks Registration", () => {
       };
       await handleBriefing(briefingCtx);
       expect(briefingCtx.reply).toHaveBeenCalledTimes(2);
-      expect(briefingCtx.reply.mock.calls[0][0]).toContain("`America/New_York`");
+      expect(briefingCtx.reply.mock.calls[0][0]).toContain("<code>America/New_York</code>");
 
       const originalFetch = globalThis.fetch;
       globalThis.fetch = vi.fn().mockResolvedValue({
@@ -109,7 +109,9 @@ describe("Bot Callbacks Registration", () => {
         for (const call of searchCtx.reply.mock.calls) {
           expect(call[0].length).toBeLessThanOrEqual(4096);
         }
-        expect(searchCtx.reply.mock.calls.map((c: any) => c[0]).join("")).toContain("%28bar%29");
+        expect(searchCtx.reply.mock.calls.map((c: any) => c[0]).join("")).toContain(
+          '<a href="https://en.wikipedia.org/wiki/Foo_(bar)">Wiki (2026) Test</a>'
+        );
       } finally {
         globalThis.fetch = originalFetch;
       }

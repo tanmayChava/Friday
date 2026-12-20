@@ -47,16 +47,15 @@ export function getEffectiveProvider(
 }
 
 /**
- * Returns the active model name for the configured (or overridden) provider.
+ * Returns the active model name for the effective (or overridden) provider.
  */
 export function getConfiguredModelName(providerOverride?: "gemini" | "groq" | "openai"): string {
   const {
-    DEFAULT_LLM_PROVIDER,
     GEMINI_MODEL,
     GROQ_MODEL,
     OPENAI_MODEL,
   } = env();
-  const provider = providerOverride ?? DEFAULT_LLM_PROVIDER;
+  const provider = getEffectiveProvider(providerOverride);
 
   if (provider === "groq") {
     return GROQ_MODEL || DEFAULT_GROQ_MODEL;
@@ -162,16 +161,33 @@ export function isRetriableModelError(error: unknown): boolean {
         : String(error);
   const errMsg = rawMessage.toLowerCase();
 
-  // HTTP status codes or error messages associated with rate limits, timeouts, outages, or regional blocks
+  // Check structured HTTP status codes first (401/403/404 are intentionally non-retriable)
+  if (typeof error === "object" && error !== null) {
+    const errObj = error as { status?: unknown; statusCode?: unknown };
+    const rawStatus = errObj.status ?? errObj.statusCode;
+    const status = typeof rawStatus === "number" ? rawStatus : Number(rawStatus);
+    if (status === 402 || status === 429 || (status >= 500 && status <= 504)) {
+      return true;
+    }
+    if (status === 401 || status === 403 || status === 404) {
+      return false;
+    }
+  }
+
+  // Word-bounded HTTP status codes (avoids matching IDs/counts like "1500" or "4290")
+  if (/\b(?:402|429|500|502|503|504)\b/.test(errMsg)) {
+    return true;
+  }
+
+  // Error messages associated with rate limits, billing, outages, timeouts, or regional blocks
   if (
-    errMsg.includes("429") ||
     errMsg.includes("rate limit") ||
     errMsg.includes("resource exhausted") ||
     errMsg.includes("quota") ||
-    errMsg.includes("500") ||
-    errMsg.includes("502") ||
-    errMsg.includes("503") ||
-    errMsg.includes("504") ||
+    errMsg.includes("overloaded") ||
+    errMsg.includes("billing") ||
+    errMsg.includes("insufficient_quota") ||
+    errMsg.includes("credit") ||
     errMsg.includes("service unavailable") ||
     errMsg.includes("bad gateway") ||
     errMsg.includes("gateway timeout") ||
@@ -184,15 +200,6 @@ export function isRetriableModelError(error: unknown): boolean {
     errMsg.includes("user location is not supported")
   ) {
     return true;
-  }
-
-  if (typeof error === "object" && error !== null) {
-    const errObj = error as { status?: unknown; statusCode?: unknown };
-    const rawStatus = errObj.status ?? errObj.statusCode;
-    const status = typeof rawStatus === "number" ? rawStatus : Number(rawStatus);
-    if (status === 429 || (status >= 500 && status <= 504)) {
-      return true;
-    }
   }
 
   return false;

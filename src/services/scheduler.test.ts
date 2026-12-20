@@ -194,7 +194,7 @@ describe("ProactiveScheduler", () => {
 
       try {
         const snapshot = await fetchBriefingSnapshot("Asia/Kolkata");
-        expect(snapshot).toBeNull();
+        expect(snapshot).toContain("temporarily unavailable");
       } finally {
         globalThis.fetch = originalFetch;
         setEnv(current);
@@ -216,7 +216,7 @@ describe("ProactiveScheduler", () => {
       try {
         const snapshot = await fetchBriefingSnapshot("Asia/Kolkata");
         expect(snapshot).not.toBeNull();
-        expect(snapshot).toContain("🌐 *International*");
+        expect(snapshot).toContain("🌐 **International**");
         expect(snapshot).toContain("Global Summit Reaches Historic Treaty");
       } finally {
         globalThis.fetch = originalFetch;
@@ -447,11 +447,11 @@ describe("ProactiveScheduler", () => {
         expect(dispatcher.dispatched.length).toBe(1);
         const text = dispatcher.dispatched[0].text;
 
-        expect(text).toContain("📋 *Reminders:* None scheduled for today.");
+        expect(text).toContain("📋 **Reminders:** None scheduled for today.");
         expect(text).not.toContain("Calendar not connected");
         expect(text).not.toContain("Clear agenda!");
         expect(text).not.toContain("Good Morning");
-        expect(text).toContain("📰 *Today's Intelligence Briefing*");
+        expect(text).toContain("📰 **Today's Intelligence Briefing**");
 
         // Chatbot filler removed
         expect(text).not.toContain("Online and ready");
@@ -744,14 +744,14 @@ describe("ProactiveScheduler", () => {
       expect(last.options?.reply_markup).toBeDefined();
     });
 
-    it("falls back to plain text if Markdown parsing fails", async () => {
+    it("falls back to plain text if HTML parsing fails", async () => {
       const sentCalls: any[] = [];
       let callCount = 0;
       const mockBot = {
         api: {
           sendMessage: vi.fn(async (chatId: number, text: string, options?: any) => {
             callCount++;
-            if (options?.parse_mode === "Markdown") {
+            if (options?.parse_mode === "HTML") {
               throw new Error("Bad Request: can't parse entities");
             }
             sentCalls.push({ chatId, text, options });

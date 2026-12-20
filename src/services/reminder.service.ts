@@ -55,7 +55,7 @@ export async function createReminderAction(
       throw new Error("Recurring reminders require a valid cron expression.");
     }
     try {
-      new Cron(trimmedCron);
+      new Cron(trimmedCron, { timezone: env().USER_TIMEZONE });
     } catch {
       throw new Error(
         `Invalid cron expression: "${params.cronExpression}". Expected a valid 5-part cron format (e.g. "0 9 * * 1-5").`
@@ -89,18 +89,38 @@ export async function snoozeReminderAction(
   }
 
   const effectiveBase = baseTimeMs ?? Date.now();
-  // Recurring reminders advance trigger_at to nextRun immediately upon delivery;
-  // snoozing must delay from now rather than pushing the next scheduled occurrence.
-  const anchorTriggerAt = reminder.is_recurring
-    ? new Date(effectiveBase).toISOString()
-    : reminder.trigger_at;
-  const newTriggerAt = computeSnoozedTime(anchorTriggerAt, minutes, effectiveBase);
-  const updated = await store.updateReminder(reminderId, {
-    trigger_at: newTriggerAt,
-    is_completed: false,
-    lease_until: null,
-    sent_at: null,
-  });
+  const newTriggerAt = computeSnoozedTime(
+    reminder.is_recurring ? new Date(effectiveBase).toISOString() : reminder.trigger_at,
+    minutes,
+    effectiveBase
+  );
+
+  // For recurring reminders, keep the existing cron schedule untouched by spawning a one-shot
+  // snoozed copy when the recurring occurrence is already scheduled for the future.
+  if (reminder.is_recurring && new Date(reminder.trigger_at).getTime() > effectiveBase) {
+    const snoozedCopy = await store.createReminder({
+      userId,
+      chatId: reminder.telegram_chat_id,
+      message: reminder.message,
+      triggerAt: newTriggerAt,
+      isRecurring: false,
+      cronExpression: null,
+    });
+    return { reminder: snoozedCopy, newTriggerAt };
+  }
+
+  const updated = await store.updateReminder(
+    reminderId,
+    {
+      trigger_at: newTriggerAt,
+      is_completed: false,
+      lease_until: null,
+      sent_at: null,
+      // Only reset delivery_attempts if near exhaustion so normal snooze cycle tracking stays accurate
+      ...(reminder.delivery_attempts >= 4 ? { delivery_attempts: 0 } : {}),
+    },
+    userId
+  );
 
   return { reminder: updated, newTriggerAt };
 }
@@ -114,11 +134,18 @@ export async function cancelReminderAction(
   if (!reminder) {
     throw new Error("Reminder not found.");
   }
+  if (reminder.is_cancelled) {
+    return { success: false, cancelledId: reminderId };
+  }
 
-  await store.updateReminder(reminderId, {
-    is_cancelled: true,
-    lease_until: null,
-  });
+  await store.updateReminder(
+    reminderId,
+    {
+      is_cancelled: true,
+      lease_until: null,
+    },
+    userId
+  );
   return { success: true, cancelledId: reminderId };
 }
 
