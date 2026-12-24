@@ -97,4 +97,87 @@ describe("Google Generative AI Thought Signature Preservation", () => {
       expect(content).toMatch(/functionCall:[\s\S]{0,120}thoughtSignature:/);
     }
   });
+
+  it("patches fresh unpatched @ai-sdk/google concise-arrow getToolCallsFromParts bundles idempotently", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { execFileSync } = await import("node:child_process");
+
+    const scriptPath = path.resolve(process.cwd(), "scripts/patch-ai-sdk.cjs");
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "friday-patch-test-"));
+
+    const buildFixture = (zVar: string, genIdParam: string, genIdCall: string) => `
+const contentSchema = ${zVar}.object({
+  parts: ${zVar}.array(${zVar}.object({
+    functionCall: ${zVar}.object({
+      name: ${zVar}.string(),
+      args: ${zVar}.unknown()
+    })
+  }))
+});
+function getToolCallsFromParts({
+  parts,
+  ${genIdParam}
+}) {
+  const functionCallParts = parts == null ? void 0 : parts.filter(
+    (part) => "functionCall" in part
+  );
+  return functionCallParts == null || functionCallParts.length === 0 ? void 0 : functionCallParts.map((part) => ({
+    toolCallType: "function",
+    toolCallId: ${genIdCall},
+    toolName: part.functionCall.name,
+    args: JSON.stringify(part.functionCall.args)
+  }));
+}
+switch (part.type) {
+  case "tool-call": {
+    return {
+      functionCall: {
+        name: part.toolName,
+        args: part.args
+      }
+    };
+  }
+}
+`;
+
+    const targets = [
+      { rel: "node_modules/@ai-sdk/google/dist/index.js", zVar: "import_zod2.z", genIdParam: "generateId: generateId2", genIdCall: "generateId2()" },
+      { rel: "node_modules/@ai-sdk/google/dist/index.mjs", zVar: "z2", genIdParam: "generateId: generateId2", genIdCall: "generateId2()" },
+      { rel: "node_modules/@ai-sdk/google/internal/dist/index.js", zVar: "import_zod.z", genIdParam: "generateId", genIdCall: "generateId()" },
+      { rel: "node_modules/@ai-sdk/google/internal/dist/index.mjs", zVar: "z", genIdParam: "generateId", genIdCall: "generateId()" },
+    ];
+
+    try {
+      for (const t of targets) {
+        const full = path.join(tmpRoot, t.rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, buildFixture(t.zVar, t.genIdParam, t.genIdCall), "utf8");
+      }
+
+      const firstRun = execFileSync(process.execPath, [scriptPath], { cwd: tmpRoot, encoding: "utf8" });
+      expect(firstRun.trim()).toBe("Patch complete (files=4, schema=4, getter=4, case=4).");
+
+      const firstPassContents = new Map<string, string>();
+      for (const t of targets) {
+        const full = path.join(tmpRoot, t.rel);
+        const patched = fs.readFileSync(full, "utf8");
+        firstPassContents.set(t.rel, patched);
+        expect(patched).toMatch(/functionCall:[\s\S]{0,120}thoughtSignature:/);
+        expect(patched).toContain(`const id = ${t.genIdCall};`);
+        expect(patched).toMatch(/__sigMap\.size > \d+/);
+        expect(patched).toContain('__cachedEntry && typeof __cachedEntry === "object"');
+      }
+
+      const secondRun = execFileSync(process.execPath, [scriptPath], { cwd: tmpRoot, encoding: "utf8" });
+      expect(secondRun.trim()).toBe("Patch complete (files=4, schema=4, getter=4, case=4).");
+      for (const t of targets) {
+        const full = path.join(tmpRoot, t.rel);
+        expect(fs.readFileSync(full, "utf8")).toBe(firstPassContents.get(t.rel));
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

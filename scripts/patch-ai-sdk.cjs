@@ -58,7 +58,7 @@ for (const relPath of targetFiles) {
   // 2. In getToolCallsFromParts: cache real signatures with TTL + max-size bound
   const alreadyBoundedSetter = /__sigMap\.size > \d+/;
   const oldUnboundedSetter = /\s*if \(!globalThis\.__googleThoughtSignatures\) globalThis\.__googleThoughtSignatures = new Map\(\);\s*globalThis\.__googleThoughtSignatures\.set\(id, sig\);/;
-  const getToolCallsRegex = /return functionCallParts == null \|\| functionCallParts\.length === 0 \? void 0 : functionCallParts\.map\(\(part\) => \{[\s\S]*?\}\);/;
+  const getToolCallsRegex = /return functionCallParts == null \|\| functionCallParts\.length === 0 \? void 0 : functionCallParts\.map\(\(part\) => (?:\(\{[\s\S]*?\}\)\);|\{[\s\S]*?\}\);)/;
   const isAltId = content.includes('generateId2()');
   const genIdCall = isAltId ? 'generateId2()' : 'generateId()';
 
@@ -69,10 +69,13 @@ for (const relPath of targetFiles) {
     changed = true;
     getterOkCount += 1;
   } else if (getToolCallsRegex.test(content)) {
+    const toolCallsMatch = content.match(getToolCallsRegex);
+    const idCallMatch = toolCallsMatch && toolCallsMatch[0].match(/toolCallId:\s*([\w$]+\(\))/);
+    const resolvedGenIdCall = idCallMatch ? idCallMatch[1] : genIdCall;
     content = content.replace(
       getToolCallsRegex,
-      `return functionCallParts == null || functionCallParts.length === 0 ? void 0 : functionCallParts.map((part) => {
-    const id = ${genIdCall};
+      () => `return functionCallParts == null || functionCallParts.length === 0 ? void 0 : functionCallParts.map((part) => {
+    const id = ${resolvedGenIdCall};
     const sig = part.thoughtSignature || part.thought_signature;
     if (sig) {
 ${boundedCacheSetter}
