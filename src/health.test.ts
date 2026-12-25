@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { createHealthApp, startHealthServer } from "./health.js";
+import { createHealthApp, registerNotFoundHandler, startHealthServer } from "./health.js";
 import { InMemoryDataStore } from "./db/in-memory-datastore.js";
 import type { Express } from "express";
 
@@ -92,8 +92,82 @@ describe("Health Server Endpoints", () => {
     expect(status).toBe(503);
     expect(body.status).toBe("unhealthy");
     expect(body.database).toBe("disconnected");
-    expect(body.error).toBe("Database check failed");
-    expect(body.error).not.toContain("Connection pool timeout");
+    expect(body.error).toEqual({
+      code: "DATABASE_UNAVAILABLE",
+      message: "Database check failed.",
+    });
+    expect(JSON.stringify(body)).not.toContain("Connection pool timeout");
+  });
+
+  it("handles oversized payloads (413) and unexpected errors (500) with structured APIError", () => {
+    const app = createHealthApp(new InMemoryDataStore());
+    const errorMiddleware = (app as any)._router.stack.find(
+      (layer: any) => layer.handle?.length === 4
+    )?.handle;
+    expect(errorMiddleware).toBeDefined();
+
+    const makeRes = () => {
+      const state = { status: 0, body: null as any, headersSent: false };
+      return {
+        state,
+        res: {
+          headersSent: false,
+          status(code: number) {
+            state.status = code;
+            return this;
+          },
+          json(data: any) {
+            state.body = data;
+            return this;
+          },
+        },
+      };
+    };
+
+    const payloadTooLarge = makeRes();
+    errorMiddleware({ status: 413, type: "entity.too.large" }, {}, payloadTooLarge.res, () => {});
+    expect(payloadTooLarge.state.status).toBe(413);
+    expect(payloadTooLarge.state.body).toEqual({
+      error: {
+        code: "PAYLOAD_TOO_LARGE",
+        message: "Request body exceeds maximum allowed size.",
+      },
+    });
+
+    const unexpected = makeRes();
+    errorMiddleware(new Error("sensitive db password"), {}, unexpected.res, () => {});
+    expect(unexpected.state.status).toBe(500);
+    expect(unexpected.state.body).toEqual({
+      error: {
+        code: "INTERNAL_ERROR",
+        message: "An unexpected internal error occurred.",
+      },
+    });
+    expect(JSON.stringify(unexpected.state.body)).not.toContain("sensitive db password");
+  });
+
+  it("handles errors thrown by routes mounted after createHealthApp via registerNotFoundHandler", () => {
+    const app = createHealthApp(new InMemoryDataStore());
+    registerNotFoundHandler(app);
+
+    const errorMiddlewares = (app as any)._router.stack.filter(
+      (layer: any) => layer.handle?.length === 4
+    );
+    expect(errorMiddlewares.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("returns structured 404 NOT_FOUND for unknown routes after registerNotFoundHandler", async () => {
+    const app = createHealthApp(new InMemoryDataStore());
+    registerNotFoundHandler(app);
+
+    const { status, body } = await invokeApp(app, "GET", "/non-existent-route");
+    expect(status).toBe(404);
+    expect(body).toEqual({
+      error: {
+        code: "NOT_FOUND",
+        message: "The requested endpoint does not exist.",
+      },
+    });
   });
 
   it("GET / returns 200 with service description", async () => {

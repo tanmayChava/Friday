@@ -4,7 +4,10 @@ import {
   getFallbackChain,
   resolveGeminiModel,
   getModel,
+  runWithModelFailover,
 } from "./model.service.js";
+import { resetDailyUsage, getDailyUsage } from "./cost-tracker.service.js";
+import { setAlertDispatcher, resetAlertRateLimits } from "./alert.service.js";
 import { env, setEnv, DEFAULT_GEMINI_MODEL, DEFAULT_GROQ_MODEL } from "../config/env.js";
 
 describe("model.service", () => {
@@ -160,6 +163,134 @@ describe("model.service", () => {
 
       const chain = getFallbackChain("Gemini");
       expect(chain.map((c) => c.provider)).toEqual(["Groq"]);
+    });
+  });
+
+  describe("runWithModelFailover", () => {
+    it("fails over on retriable error and counts quota per attempt", async () => {
+      resetDailyUsage();
+      setEnv({ ...baseEnv, DAILY_LLM_CALL_CAP: 10 });
+      const primary = { modelId: "primary" } as any;
+      const fallback = { modelId: "fallback" } as any;
+
+      const outcome = await runWithModelFailover(
+        async (model) => {
+          if (model === primary) throw new Error("503 Service Unavailable");
+          return "fallback-ok";
+        },
+        {
+          model: primary,
+          fallbacks: [{ provider: "Groq", modelName: "llama-3.3-70b-versatile", model: fallback }],
+        }
+      );
+
+      expect(outcome.ok).toBe(true);
+      if (outcome.ok) {
+        expect(outcome.value).toBe("fallback-ok");
+        expect(outcome.isFallback).toBe(true);
+        expect(outcome.provider).toBe("Groq");
+      }
+      expect(getDailyUsage("llm").count).toBe(2);
+    });
+
+    it("stops immediately on non-retriable error without invoking fallbacks", async () => {
+      resetDailyUsage();
+      const primary = { modelId: "primary" } as any;
+      const fallback = { modelId: "fallback" } as any;
+      let fallbackCalled = false;
+
+      const outcome = await runWithModelFailover(
+        async (model) => {
+          if (model === primary) throw { status: 400, message: "Bad request" };
+          fallbackCalled = true;
+          return "never";
+        },
+        {
+          model: primary,
+          fallbacks: [{ provider: "OpenAI", modelName: "gpt-4o", model: fallback }],
+        }
+      );
+
+      expect(outcome.ok).toBe(false);
+      expect(fallbackCalled).toBe(false);
+      if (!outcome.ok && outcome.reason === "failed") {
+        expect(outcome.isRetriable).toBe(false);
+      }
+    });
+
+    it("returns quota_exceeded when reserve leaves no room", async () => {
+      resetDailyUsage();
+      setEnv({ ...baseEnv, DAILY_LLM_CALL_CAP: 10 });
+      let ran = false;
+
+      const outcome = await runWithModelFailover(
+        async () => {
+          ran = true;
+          return "nope";
+        },
+        {
+          model: { modelId: "primary" } as any,
+          quotaReserve: 10,
+        }
+      );
+
+      expect(ran).toBe(false);
+      expect(outcome.ok).toBe(false);
+      if (!outcome.ok) {
+        expect(outcome.reason).toBe("quota_exceeded");
+      }
+    });
+
+    it("dispatches all_models_down alert when enabled and all retriable attempts fail", async () => {
+      resetDailyUsage();
+      resetAlertRateLimits();
+      const alerts: string[] = [];
+      setAlertDispatcher({
+        async sendAlert(msg) {
+          alerts.push(msg);
+        },
+      });
+      try {
+        const outcome = await runWithModelFailover(
+          async () => {
+            throw new Error("503 Service Unavailable");
+          },
+          {
+            model: { modelId: "primary" } as any,
+            alertOnAllDown: true,
+          }
+        );
+        expect(outcome.ok).toBe(false);
+        expect(alerts.length).toBe(1);
+        expect(alerts[0]).toContain("all_models_down");
+      } finally {
+        setAlertDispatcher(null);
+      }
+    });
+
+    it("does not emit all_models_down alert when deadline expires before any candidate runs", async () => {
+      resetDailyUsage();
+      resetAlertRateLimits();
+      const alerts: string[] = [];
+      setAlertDispatcher({
+        async sendAlert(msg) {
+          alerts.push(msg);
+        },
+      });
+      try {
+        const outcome = await runWithModelFailover(
+          async () => "never",
+          {
+            model: { modelId: "primary" } as any,
+            timeoutMs: 0,
+            alertOnAllDown: true,
+          }
+        );
+        expect(outcome.ok).toBe(false);
+        expect(alerts).toEqual([]);
+      } finally {
+        setAlertDispatcher(null);
+      }
     });
   });
 });

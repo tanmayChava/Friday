@@ -73,6 +73,65 @@ export async function replyHtmlSafe(
 }
 
 /**
+ * Edits a Telegram message with HTML formatting, falling back to plain text
+ * without double-throwing if entity parsing or editing fails.
+ */
+export async function editHtmlSafe(
+  ctx: Pick<Context, "editMessageText">,
+  htmlText: string,
+  extra: Record<string, unknown> = {}
+): Promise<void> {
+  const truncated =
+    htmlText.length > MAX_TELEGRAM_MSG_LEN
+      ? `${htmlText.slice(0, MAX_TELEGRAM_MSG_LEN - 20)}...`
+      : htmlText;
+
+  try {
+    await withTelegramRetry(() =>
+      ctx.editMessageText(truncated, {
+        ...extra,
+        parse_mode: "HTML",
+      } as any)
+    );
+  } catch {
+    try {
+      const plain = stripHtmlTags(truncated).slice(0, MAX_TELEGRAM_MSG_LEN);
+      await withTelegramRetry(() => ctx.editMessageText(plain, extra as any));
+    } catch {
+      // Ignore secondary edit errors (e.g. message deleted or unchanged)
+    }
+  }
+}
+
+/**
+ * Sends an HTML-formatted message directly via a Telegram API client,
+ * with 429 retry, truncation, and plain-text fallback.
+ */
+export async function sendHtmlWithFallback(
+  api: { sendMessage(chatId: number, text: string, other?: any): Promise<unknown> },
+  chatId: number,
+  htmlText: string,
+  extra: Record<string, unknown> = {}
+): Promise<void> {
+  const truncated =
+    htmlText.length > MAX_TELEGRAM_MSG_LEN
+      ? `${htmlText.slice(0, MAX_TELEGRAM_MSG_LEN - 32)}\n... [truncated]`
+      : htmlText;
+
+  try {
+    await withTelegramRetry(() =>
+      api.sendMessage(chatId, truncated, {
+        ...extra,
+        parse_mode: "HTML",
+      })
+    );
+  } catch {
+    const plain = stripHtmlTags(truncated).slice(0, MAX_TELEGRAM_MSG_LEN);
+    await withTelegramRetry(() => api.sendMessage(chatId, plain, extra));
+  }
+}
+
+/**
  * Chunks Markdown text BEFORE converting each chunk to Telegram HTML so tags
  * and code blocks stay balanced across chunk boundaries.
  */

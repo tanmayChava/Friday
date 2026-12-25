@@ -1,5 +1,24 @@
 import "dotenv/config";
 import { z } from "zod";
+import { parseTimeString } from "../utils/time.js";
+
+function isValidTimeZone(tz: string): boolean {
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isValidBriefingTime(time: string): boolean {
+  try {
+    parseTimeString(time);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 export const DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile";
@@ -35,12 +54,20 @@ export const EnvSchema = z.object({
     .min(1, "SUPABASE_SERVICE_ROLE_KEY is required"),
 
   // System Settings
-  USER_TIMEZONE: z.string().default("Asia/Kolkata"),
+  USER_TIMEZONE: z
+    .string()
+    .default("Asia/Kolkata")
+    .refine(isValidTimeZone, { message: "USER_TIMEZONE must be a valid IANA timezone identifier" }),
   USER_NAME: z.string().default("Boss"),
-  BRIEFING_TIME: z.string().default("07:00"), // HH:MM in USER_TIMEZONE
-  BRIEFING_MISSED_GRACE_PERIOD_MINUTES: z.coerce.number().min(1).default(120),
-  DAILY_LLM_CALL_CAP: z.coerce.number().min(1).default(100),
-  DAILY_TAVILY_CALL_CAP: z.coerce.number().min(1).default(50),
+  BRIEFING_TIME: z
+    .string()
+    .default("07:00")
+    .refine(isValidBriefingTime, {
+      message: "BRIEFING_TIME must be a valid HH:MM or 12-hour time string",
+    }), // HH:MM in USER_TIMEZONE
+  BRIEFING_MISSED_GRACE_PERIOD_MINUTES: z.coerce.number().int().min(1).default(120),
+  DAILY_LLM_CALL_CAP: z.coerce.number().int().min(1).default(100),
+  DAILY_TAVILY_CALL_CAP: z.coerce.number().int().min(1).default(50),
 
   // Deployment
   WEBHOOK_URL: z
@@ -76,9 +103,12 @@ export const EnvSchema = z.object({
     NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
   })
   .refine(
-    (data) => !data.WEBHOOK_URL || (Boolean(data.TELEGRAM_WEBHOOK_SECRET) && (data.TELEGRAM_WEBHOOK_SECRET?.length ?? 0) >= 16),
+    (data) =>
+      !data.WEBHOOK_URL ||
+      /^[A-Za-z0-9_-]{16,256}$/.test(data.TELEGRAM_WEBHOOK_SECRET ?? ""),
     {
-      message: "TELEGRAM_WEBHOOK_SECRET is required and must be at least 16 characters when WEBHOOK_URL is configured",
+      message:
+        "TELEGRAM_WEBHOOK_SECRET is required and must be at least 16 characters (only A-Z, a-z, 0-9, _, -) when WEBHOOK_URL is configured",
       path: ["TELEGRAM_WEBHOOK_SECRET"],
     }
   );

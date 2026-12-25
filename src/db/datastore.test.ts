@@ -146,13 +146,17 @@ describe("InMemoryDataStore", () => {
     expect(matches[0].similarity).toBeGreaterThan(0.9);
   });
 
-  it("searches memories by keyword fallback", async () => {
+  it("searches memories by keyword fallback with token-OR parity", async () => {
     await store.storeMemory(100, "TypeScript is awesome", ["tech"], 5, null);
     await store.storeMemory(100, "Likes coffee with oat milk", ["food"], 3, null);
 
     const results = await store.searchMemoriesKeyword(100, "coffee", 5);
     expect(results.length).toBe(1);
     expect(results[0].content).toBe("Likes coffee with oat milk");
+
+    const multiToken = await store.searchMemoriesKeyword(100, "typescript espresso", 5);
+    expect(multiToken.length).toBe(1);
+    expect(multiToken[0].content).toBe("TypeScript is awesome");
   });
 
   it("marks superseded memories inactive", async () => {
@@ -455,7 +459,17 @@ describe("InMemoryDataStore", () => {
 
       expect(await store.getSessionMessages(conv, 0)).toEqual([]);
       expect(await store.getContextMessages(conv, 0)).toEqual([]);
+      expect(await store.getOldMessages(new Date(Date.now() + 60_000).toISOString(), 0)).toEqual([]);
       expect(await store.searchMessageHistory(chatId, "   ")).toEqual([]);
+    });
+
+    it("enforces optional userId ownership check in deleteMemory", async () => {
+      const mem = await store.storeMemory(100, "Owner secret", [], 4, null);
+      await store.deleteMemory(mem.id, 999);
+      expect(await store.listMemories(100)).toHaveLength(1);
+
+      await store.deleteMemory(mem.id, 100);
+      expect(await store.listMemories(100)).toHaveLength(0);
     });
   });
 });

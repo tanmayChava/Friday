@@ -1,5 +1,5 @@
 import type { Context } from "grammy";
-import { clearConversation } from "../../services/context.service.js";
+import { clearConversation } from "../../services/session.service.js";
 import { replyHtmlSafe, formatCommandError } from "../../utils/telegram.js";
 
 export async function handleClear(ctx: Context): Promise<void> {

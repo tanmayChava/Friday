@@ -483,6 +483,37 @@ describe("Core Actions", () => {
         globalThis.fetch = originalFetch;
       }
     });
+
+    it("rejects malformed Tavily response shapes and strips non-http(s) URLs", async () => {
+      const originalFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = async () =>
+          ({
+            ok: true,
+            json: async () => ({ results: "not-an-array" }),
+          }) as any;
+        await expect(webSearchAction("bad shape")).rejects.toThrow(
+          /Invalid Tavily search response shape/
+        );
+
+        globalThis.fetch = async () =>
+          ({
+            ok: true,
+            json: async () => ({
+              answer: null,
+              results: [
+                { title: "Suspicious", url: "javascript:alert(1)", content: "bad" },
+                { title: "Legit", url: "https://example.com", content: "good" },
+              ],
+            }),
+          }) as any;
+        const result = await webSearchAction("url check");
+        expect(result.results[0].url).toBe("");
+        expect(result.results[1].url).toBe("https://example.com");
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
   });
 
   describe("Embedding Failure Alerting & Error Paths", () => {
@@ -753,6 +784,24 @@ describe("Core Actions", () => {
       } finally {
         globalThis.fetch = originalFetch;
         setEnv(originalEnv);
+      }
+    });
+
+    it("rejects embedding responses with non-finite or non-numeric values", async () => {
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          embedding: { values: [0.1, "bad", 0.3] },
+        }),
+      });
+
+      try {
+        await expect(generateEmbedding("Bad vector")).rejects.toThrow(
+          /Invalid embedding response format/
+        );
+      } finally {
+        globalThis.fetch = originalFetch;
       }
     });
   });

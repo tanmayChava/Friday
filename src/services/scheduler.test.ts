@@ -4,12 +4,14 @@ import {
   ProactiveScheduler,
   InMemoryDispatcher,
   TelegramDispatcher,
+} from "./scheduler.service.js";
+import {
   fetchBriefingSnapshot,
   BRIEFING_CATEGORIES,
   formatToIST,
   extractAnalysisAndAuthor,
   isLowQualityTitle,
-} from "./scheduler.service.js";
+} from "./briefing.service.js";
 import { env, setEnv } from "../config/env.js";
 
 describe("ProactiveScheduler", () => {
@@ -708,7 +710,7 @@ describe("ProactiveScheduler", () => {
       });
 
       try {
-        const { fetchBriefingSnapshot } = await import("./scheduler.service.js");
+        const { fetchBriefingSnapshot } = await import("./briefing.service.js");
         await fetchBriefingSnapshot("Asia/Kolkata");
         // At most 2 fetch calls should have executed due to DAILY_TAVILY_CALL_CAP: 2
         expect(fetchCount).toBeLessThanOrEqual(2);

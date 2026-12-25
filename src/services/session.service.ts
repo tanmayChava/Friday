@@ -1,8 +1,8 @@
 import { generateText, type LanguageModel } from "ai";
+import { env } from "../config/env.js";
 import { getDataStore } from "../db/datastore-provider.js";
 import type { DataStore } from "../db/datastore.js";
-import { getModel, getFallbackChain, isRetriableModelError } from "./model.service.js";
-import { checkAndIncrementUsage } from "./cost-tracker.service.js";
+import { runWithModelFailover } from "./model.service.js";
 import type { ConversationSession, HistorySearchResult } from "../db/schema.js";
 
 const AUTO_TITLE_TIMEOUT_MS = 10_000;
@@ -46,48 +46,41 @@ export async function maybeAutoTitleSession(
       return null;
     }
 
-    // 3. Enforce daily LLM usage quota check
-    const usageCheck = await checkAndIncrementUsage("llm");
-    if (!usageCheck.allowed) {
-      console.warn(`[session.service] Auto-titling skipped for ${conversationId}: LLM usage cap reached.`);
-      return null;
-    }
-
     const transcript = messages
       .map((m) => `${m.role.toUpperCase()}: ${m.content.slice(0, 300)}`)
       .join("\n");
 
-    const candidates: LanguageModel[] = model
-      ? [model]
-      : [getModel(), ...getFallbackChain().map((f) => f.model)];
-
-    for (const activeModel of candidates) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(new Error("Auto-title timed out")), AUTO_TITLE_TIMEOUT_MS);
-      try {
+    const outcome = await runWithModelFailover(
+      async (activeModel, { abortSignal }) => {
         const result = await generateText({
           model: activeModel,
           system: TITLE_PROMPT,
           prompt: `Dialogue:\n${transcript}\n\nTitle:`,
           maxTokens: 20,
-          abortSignal: controller.signal,
+          abortSignal,
         });
-
-        const cleanedTitle = result.text.replace(/["'`*]/g, "").trim();
-        if (cleanedTitle && cleanedTitle.length > 2) {
-          await store.updateSessionTitle(conversationId, cleanedTitle);
-          return cleanedTitle;
-        }
-        return null;
-      } catch (err) {
-        if (!model && isRetriableModelError(err)) {
-          continue;
-        }
-        throw err;
-      } finally {
-        clearTimeout(timer);
+        return result.text.replace(/["'`*]/g, "").trim();
+      },
+      {
+        model,
+        timeoutMs: AUTO_TITLE_TIMEOUT_MS,
       }
+    );
+
+    if (!outcome.ok) {
+      if (outcome.reason === "quota_exceeded") {
+        console.warn(`[session.service] Auto-titling skipped for ${conversationId}: LLM usage cap reached.`);
+      } else {
+        console.warn(`[session.service] Auto-titling failed for ${conversationId}:`, outcome.error);
+      }
+      return null;
     }
+
+    if (outcome.value && outcome.value.length > 2) {
+      await store.updateSessionTitle(conversationId, outcome.value);
+      return outcome.value;
+    }
+    return null;
   } catch (err) {
     console.warn(`[session.service] Auto-titling failed for ${conversationId}:`, err);
   } finally {
@@ -139,6 +132,13 @@ export async function deleteSession(
   chatId?: number
 ): Promise<void> {
   return store.deleteSession(conversationId, chatId);
+}
+
+export async function clearConversation(
+  chatId: number,
+  store: DataStore = getDataStore()
+): Promise<void> {
+  return store.clearConversation(chatId, env().TELEGRAM_ALLOWED_USER_ID);
 }
 
 export async function searchChatHistory(

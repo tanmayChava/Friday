@@ -10,8 +10,18 @@ import type {
   HistorySearchResult,
 } from "./schema.js";
 import type { DataStore } from "./datastore.js";
+import {
+  ACTIVE_SESSION_WINDOW_MS,
+  CONTEXT_BRIDGE_WINDOW_MS,
+  BRIEFING_CLAIM_LEASE_MS,
+  tokenizeKeywordQuery,
+} from "./datastore.js";
 import { getSupabaseClient } from "./supabase.js";
 import { escapeSqlWildcards } from "../utils/sanitize.js";
+
+function buildPostgrestIlikeOrFilter(column: string, tokens: string[]): string {
+  return tokens.map((t) => `${column}.ilike.*${escapeSqlWildcards(t)}*`).join(",");
+}
 
 export class SupabaseDataStore implements DataStore {
   private db: SupabaseClient<Database>;
@@ -20,10 +30,22 @@ export class SupabaseDataStore implements DataStore {
     this.db = client ?? getSupabaseClient();
   }
 
+  private async countSessionMessages(conversationId: string): Promise<number> {
+    const { count, error } = await this.db
+      .from("messages")
+      .select("id", { count: "exact", head: true })
+      .eq("conversation_id", conversationId);
+    if (error) {
+      console.warn(`[supabase-store] Failed to count messages for session ${conversationId}:`, error.message);
+      return 0;
+    }
+    return count ?? 0;
+  }
+
   // ─── Conversations & Messages ──────────────────────────
 
   async getOrCreateConversation(chatId: number): Promise<string> {
-    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const cutoff = new Date(Date.now() - ACTIVE_SESSION_WINDOW_MS).toISOString();
     // Look for recent active conversation (last 24h)
     const { data: existing, error: findError } = await this.db
       .from("conversations")
@@ -184,7 +206,7 @@ export class SupabaseDataStore implements DataStore {
 
     // Bridge prior conversation if active session has fewer than limit messages
     try {
-      const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+      const sevenDaysAgo = new Date(Date.now() - CONTEXT_BRIDGE_WINDOW_MS).toISOString();
       const { data: priorConv } = await this.db
         .from("conversations")
         .select("id")
@@ -253,19 +275,12 @@ export class SupabaseDataStore implements DataStore {
     }
 
     // Fetch message counts using lightweight HEAD count queries (avoids downloading message rows)
-    const convIds = convs.map((c) => c.id);
     const countMap = new Map<string, number>();
 
-    if (convIds.length > 0) {
+    if (convs.length > 0) {
       await Promise.all(
         convs.map(async (c) => {
-          const { count, error: countErr } = await this.db
-            .from("messages")
-            .select("id", { count: "exact", head: true })
-            .eq("conversation_id", c.id);
-          if (!countErr && count !== null) {
-            countMap.set(c.id, count);
-          }
+          countMap.set(c.id, await this.countSessionMessages(c.id));
         })
       );
     }
@@ -293,10 +308,7 @@ export class SupabaseDataStore implements DataStore {
       return null;
     }
 
-    const { count } = await this.db
-      .from("messages")
-      .select("id", { count: "exact", head: true })
-      .eq("conversation_id", data.id);
+    const messageCount = await this.countSessionMessages(data.id);
 
     return {
       id: data.id,
@@ -304,14 +316,14 @@ export class SupabaseDataStore implements DataStore {
       title: data.title,
       summary: data.summary,
       isActive: data.is_active,
-      messageCount: count ?? 0,
+      messageCount,
       createdAt: data.created_at,
       updatedAt: data.updated_at,
     };
   }
 
   async getActiveSession(chatId: number): Promise<ConversationSession | null> {
-    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const cutoff = new Date(Date.now() - ACTIVE_SESSION_WINDOW_MS).toISOString();
     const { data, error } = await this.db
       .from("conversations")
       .select("id, telegram_chat_id, title, summary, is_active, created_at, updated_at")
@@ -326,10 +338,7 @@ export class SupabaseDataStore implements DataStore {
       return null;
     }
 
-    const { count } = await this.db
-      .from("messages")
-      .select("id", { count: "exact", head: true })
-      .eq("conversation_id", data.id);
+    const messageCount = await this.countSessionMessages(data.id);
 
     return {
       id: data.id,
@@ -337,7 +346,7 @@ export class SupabaseDataStore implements DataStore {
       title: data.title,
       summary: data.summary,
       isActive: data.is_active,
-      messageCount: count ?? 0,
+      messageCount,
       createdAt: data.created_at,
       updatedAt: data.updated_at,
     };
@@ -393,10 +402,7 @@ export class SupabaseDataStore implements DataStore {
       throw new Error(`Failed to switch to session ${targetConversationId}: ${error?.message ?? "Not found"}`);
     }
 
-    const { count } = await this.db
-      .from("messages")
-      .select("id", { count: "exact", head: true })
-      .eq("conversation_id", data.id);
+    const messageCount = await this.countSessionMessages(data.id);
 
     return {
       id: data.id,
@@ -404,7 +410,7 @@ export class SupabaseDataStore implements DataStore {
       title: data.title,
       summary: data.summary,
       isActive: data.is_active,
-      messageCount: count ?? 0,
+      messageCount,
       createdAt: data.created_at,
       updatedAt: data.updated_at,
     };
@@ -527,10 +533,7 @@ export class SupabaseDataStore implements DataStore {
         if (safeWords.length === 0) {
           continue;
         }
-        const orFilter = safeWords
-          .map((w) => `content.ilike.*${escapeSqlWildcards(w)}*`)
-          .join(",");
-        msgQuery = msgQuery.or(orFilter);
+        msgQuery = msgQuery.or(buildPostgrestIlikeOrFilter("content", safeWords));
       }
 
       const batchLimit = Math.max(limit * 5, 50);
@@ -748,12 +751,7 @@ export class SupabaseDataStore implements DataStore {
   ): Promise<Memory[]> {
     const trimmed = query.trim();
     if (!trimmed || limit <= 0) return [];
-    const tokens = trimmed
-      .toLowerCase()
-      .split(/\s+/)
-      .map((w) => w.replace(/[,()"\\]/g, "").trim())
-      .filter((w) => w.length >= 2)
-      .slice(0, 6);
+    const tokens = tokenizeKeywordQuery(trimmed);
 
     let dbQuery = this.db
       .from("memories")
@@ -765,10 +763,7 @@ export class SupabaseDataStore implements DataStore {
       const escapedQuery = escapeSqlWildcards(tokens[0] ?? trimmed);
       dbQuery = dbQuery.ilike("content", `%${escapedQuery}%`);
     } else {
-      const orFilter = tokens
-        .map((t) => `content.ilike.*${escapeSqlWildcards(t)}*`)
-        .join(",");
-      dbQuery = dbQuery.or(orFilter);
+      dbQuery = dbQuery.or(buildPostgrestIlikeOrFilter("content", tokens));
     }
 
     const { data, error } = await dbQuery
@@ -856,7 +851,7 @@ export class SupabaseDataStore implements DataStore {
 
   async getMemoryCount(userId?: number): Promise<number> {
     let query = this.db.from("memories").select("*", { count: "exact", head: true });
-    if (userId) {
+    if (userId !== undefined) {
       query = query.eq("user_id", userId).eq("is_active", true);
     }
     const { count, error } = await query;
@@ -1076,7 +1071,7 @@ export class SupabaseDataStore implements DataStore {
     }
 
     // 2. If already exists, attempt atomic claim update where sent_at IS NULL and claimed_at expired
-    const twoMinutesAgoIso = new Date(Date.now() - 120_000).toISOString();
+    const twoMinutesAgoIso = new Date(Date.now() - BRIEFING_CLAIM_LEASE_MS).toISOString();
     const { data: updated, error: updateError } = await this.db
       .from("scheduled_briefings")
       .update({ claimed_at: nowIso })

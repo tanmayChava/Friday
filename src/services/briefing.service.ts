@@ -1,8 +1,8 @@
-import { parseTimeString } from "../utils/time.js";
+import { parseTimeString, getCachedDateTimeFormat } from "../utils/time.js";
 import type { DataStore } from "../db/datastore.js";
 import { getDataStore } from "../db/datastore-provider.js";
 import { env } from "../config/env.js";
-import { checkAndIncrementUsage } from "./cost-tracker.service.js";
+import { executeTavilySearch } from "./research.service.js";
 
 // ─── Live Briefing Types & Definitions ───────────────────────────────────────
 
@@ -429,40 +429,24 @@ export function extractAnalysisAndAuthor(
   return { isAnalysis: true, label: `[Analysis] ` };
 }
 
-const TAVILY_BRIEFING_TIMEOUT_MS = 15_000;
-const _tzDateFormatters = new Map<string, Intl.DateTimeFormat>();
-const _tzTimeFormatters = new Map<string, Intl.DateTimeFormat>();
-
 function getTzFormatters(timezone: string): {
   dateFmt: Intl.DateTimeFormat;
   timeFmt: Intl.DateTimeFormat;
 } {
-  let dateFmt = _tzDateFormatters.get(timezone);
-  let timeFmt = _tzTimeFormatters.get(timezone);
-  if (!dateFmt || !timeFmt) {
-    dateFmt = new Intl.DateTimeFormat("en-GB", {
+  return {
+    dateFmt: getCachedDateTimeFormat("en-GB", {
       timeZone: timezone,
       day: "numeric",
       month: "short",
       year: "numeric",
-    });
-    timeFmt = new Intl.DateTimeFormat("en-US", {
+    }),
+    timeFmt: getCachedDateTimeFormat("en-US", {
       timeZone: timezone,
       hour: "2-digit",
       minute: "2-digit",
       hour12: true,
-    });
-    if (_tzDateFormatters.size >= 32) {
-      const oldest = _tzDateFormatters.keys().next().value;
-      if (oldest !== undefined) {
-        _tzDateFormatters.delete(oldest);
-        _tzTimeFormatters.delete(oldest);
-      }
-    }
-    _tzDateFormatters.set(timezone, dateFmt);
-    _tzTimeFormatters.set(timezone, timeFmt);
-  }
-  return { dateFmt, timeFmt };
+    }),
+  };
 }
 
 export function formatToOwnerTime(
@@ -602,70 +586,28 @@ async function queryTavilyCategoryWithStatus(
   days: number,
   includeDomains?: string[]
 ): Promise<TavilyQueryOutcome> {
-  try {
-    const usageCheck = await checkAndIncrementUsage("tavily");
-    if (!usageCheck.allowed) {
-      console.warn("[scheduler:briefing] Daily Tavily call cap reached. Skipping category search:", usageCheck.error);
-      return { results: [], status: "quota_exceeded" };
-    }
+  const outcome = await executeTavilySearch(query, {
+    apiKey,
+    topic: "news",
+    days,
+    maxResults: 12,
+    includeAnswer: false,
+    includeDomains,
+    excludeDomains: BRIEFING_EXCLUDE_DOMAINS,
+  });
 
-    const payload: Record<string, any> = {
-      query,
-      topic: "news",
-      days,
-      max_results: 12,
-      search_depth: "basic",
-      include_answer: false,
-      include_raw_content: false,
-      exclude_domains: BRIEFING_EXCLUDE_DOMAINS,
-    };
-
-    if (includeDomains && includeDomains.length > 0) {
-      payload.include_domains = includeDomains;
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      controller.abort(new Error(`Tavily briefing query timed out after ${TAVILY_BRIEFING_TIMEOUT_MS / 1000}s`));
-    }, TAVILY_BRIEFING_TIMEOUT_MS);
-
-    let response: Response;
-    try {
-      response = await fetch("https://api.tavily.com/search", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (!response.ok) {
-      console.warn(
-        `[scheduler:briefing] Tavily search responded with status ${response.status} ${response.statusText}`
-      );
-      return { results: [], status: "error" };
-    }
-
-    let data: any;
-    try {
-      data = await response.json();
-    } catch {
-      console.warn("[scheduler:briefing] Failed to parse Tavily search JSON response");
-      return { results: [], status: "error" };
-    }
-    return {
-      results: Array.isArray(data?.results) ? data.results : [],
-      status: "ok",
-    };
-  } catch (err) {
-    console.warn("[scheduler:briefing] Failed to fetch query bullets from Tavily:", err);
+  if (outcome.status === "quota_exceeded") {
+    console.warn("[scheduler:briefing] Daily Tavily call cap reached. Skipping category search:", outcome.error);
+    return { results: [], status: "quota_exceeded" };
+  }
+  if (outcome.status === "error") {
+    console.warn("[scheduler:briefing] Failed to fetch query bullets from Tavily:", outcome.error);
     return { results: [], status: "error" };
   }
+  return {
+    results: outcome.results,
+    status: "ok",
+  };
 }
 
 export async function queryTavilyCategory(

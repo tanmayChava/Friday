@@ -1,5 +1,5 @@
 import { generateText, type LanguageModel } from "ai";
-import { env, DEFAULT_GEMINI_MODEL } from "../config/env.js";
+import { env } from "../config/env.js";
 import { buildSystemPrompt } from "../config/persona.js";
 import { getDataStore } from "../db/datastore-provider.js";
 import type { DataStore } from "../db/datastore.js";
@@ -11,13 +11,14 @@ import {
   getEffectiveProvider,
   resolveGeminiModel,
   getConfiguredModelName,
+  getModelNameForProvider,
   getFallbackChain,
   isRetriableModelError,
+  runWithModelFailover,
   type FallbackModelDescriptor,
 } from "./model.service.js";
 import { maybeAutoTitleSession } from "./session.service.js";
 import { logger } from "../utils/logger.js";
-import { sendCriticalAlert } from "./alert.service.js";
 import { checkAndIncrementUsage } from "./cost-tracker.service.js";
 import type { NotificationDispatcher, ProactiveScheduler } from "./scheduler.service.js";
 
@@ -197,90 +198,95 @@ export class AssistantEngine {
       turnState,
     });
 
-    // 7. Generation executor with shared turn-level timeout budget
-    const turnDeadline = Date.now() + this.timeoutMs;
-    let llmCallAttempt = 0;
+    // 7. Generation executor routed through the shared model runner seam
+    let abortedByQuotaCap = false;
     const runGeneration = async (
       modelToUse: LanguageModel,
+      outerSignal: AbortSignal,
+      remainingMs: number,
       toolsToUse: any = scopedTools
     ): Promise<{ text: string; tokensUsed?: number }> => {
-      const remainingMs = turnDeadline - Date.now();
       if (remainingMs <= 1_000) {
         throw new Error(`LLM turn budget timed out after ${this.timeoutMs / 1000}s`);
       }
 
-      if (llmCallAttempt > 0) {
-        // Retry / failover invocation uses an additional LLM request beyond the initial turn quota check
-        const retryUsage = await checkAndIncrementUsage("llm");
-        if (!retryUsage.allowed) {
-          throw new Error(retryUsage.error ?? "Daily LLM call limit reached during retry.");
-        }
-      }
-      llmCallAttempt++;
-
       const abortController = new AbortController();
-      const timeoutId = setTimeout(() => {
-        abortController.abort(new Error(`LLM response timed out after ${Math.round(remainingMs / 1000)}s`));
-      }, remainingMs);
+      const onOuterAbort = () => abortController.abort(outerSignal.reason);
+      if (outerSignal.aborted) {
+        abortController.abort(outerSignal.reason);
+      } else {
+        outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+      }
 
       let stepIndex = 0;
+      let stepQuotaError: Error | null = null;
+      const pendingStepChecks: Promise<void>[] = [];
       try {
-        const result = await generateText({
-          model: modelToUse,
-          system: systemPrompt,
-          messages: [
-            ...messages,
-            { role: "user", content: `<user_message>\n${sanitizeUserContent(userMessage)}\n</user_message>` },
-          ],
-          tools: toolsToUse,
-          maxSteps: this.maxSteps,
-          abortSignal: abortController.signal,
-          onStepFinish: (step) => {
-            if (stepIndex > 0) {
-              // Enforce daily cap across multi-step tool loops
-              void checkAndIncrementUsage("llm").then((stepUsage) => {
-                if (!stepUsage.allowed) {
-                  abortController.abort(
-                    new Error(stepUsage.error ?? "Daily LLM call limit reached during tool loop.")
-                  );
-                }
-              });
-            }
-            stepIndex++;
-            if (step.toolCalls && step.toolCalls.length > 0) {
-              for (const tc of step.toolCalls) {
-                logger.info("tool_call", {
-                  toolName: tc.toolName,
-                  toolCallId: tc.toolCallId,
-                  args: (tc as any).args ?? {},
+        let result;
+        try {
+          result = await generateText({
+            model: modelToUse,
+            system: systemPrompt,
+            messages: [
+              ...messages,
+              { role: "user", content: `<user_message>\n${sanitizeUserContent(userMessage)}\n</user_message>` },
+            ],
+            tools: toolsToUse,
+            maxSteps: this.maxSteps,
+            abortSignal: abortController.signal,
+            onStepFinish: (step) => {
+              if (stepIndex > 0) {
+                // Enforce daily cap across multi-step tool loops and await settlement before returning
+                const checkPromise = checkAndIncrementUsage("llm").then((stepUsage) => {
+                  if (!stepUsage.allowed) {
+                    stepQuotaError = new Error(
+                      stepUsage.error ?? "Daily LLM call limit reached during tool loop."
+                    );
+                    abortedByQuotaCap = true;
+                    abortController.abort(stepQuotaError);
+                  }
                 });
+                pendingStepChecks.push(checkPromise);
               }
-            }
-          },
-        });
+              stepIndex++;
+              if (step.toolCalls && step.toolCalls.length > 0) {
+                for (const tc of step.toolCalls) {
+                  logger.info("tool_call", {
+                    toolName: tc.toolName,
+                    toolCallId: tc.toolCallId,
+                    args: (tc as any).args ?? {},
+                  });
+                }
+              }
+            },
+          });
+        } catch (genErr) {
+          await Promise.all(pendingStepChecks);
+          if (stepQuotaError) {
+            throw stepQuotaError;
+          }
+          throw genErr;
+        }
+
+        await Promise.all(pendingStepChecks);
+        if (stepQuotaError) {
+          throw stepQuotaError;
+        }
 
         return {
           text: result.text.trim() || "✓ Done, Boss.",
           tokensUsed: result.usage?.totalTokens,
         };
       } finally {
-        clearTimeout(timeoutId);
+        outerSignal.removeEventListener("abort", onOuterAbort);
       }
     };
 
-    let responseText = "";
-    let dbResponseText = "";
-    let tokensUsed: number | undefined;
-    const startTime = Date.now();
     const primaryProvider = this.hasInjectedModel
       ? env().DEFAULT_LLM_PROVIDER
       : getEffectiveProvider();
     const primaryModelName = this.hasInjectedModel
-      ? primaryProvider === "groq"
-        ? env().GROQ_MODEL || "llama-3.3-70b-versatile"
-        : primaryProvider === "openai"
-          ? env().OPENAI_MODEL || "gpt-4o"
-          : resolveGeminiModel(env().GEMINI_MODEL)
+      ? getModelNameForProvider(primaryProvider)
       : getConfiguredModelName(primaryProvider);
 
     const isGroqSchemaError = (err: unknown): boolean => {
@@ -288,130 +294,67 @@ export class AssistantEngine {
       return /tool|schema|function|json_validate|validation|invalid.*parameter/i.test(msg);
     };
 
-    const runWithGroqSchemaRetry = async (
-      modelToUse: LanguageModel,
-      providerName: string,
-      modelName: string
-    ): Promise<{ text: string; tokensUsed?: number }> => {
-      if (!providerName.toLowerCase().includes("groq")) {
-        return runGeneration(modelToUse);
-      }
-      try {
-        return await runGeneration(modelToUse);
-      } catch (groqErr) {
-        if (isRetriableModelError(groqErr) || !isGroqSchemaError(groqErr)) {
-          throw groqErr;
+    const outcome = await runWithModelFailover(
+      async (modelToUse, attemptCtx) => {
+        if (!attemptCtx.provider.toLowerCase().includes("groq")) {
+          return runGeneration(modelToUse, attemptCtx.abortSignal, attemptCtx.remainingMs);
         }
-        logger.warn("groq_retry_with_simpler_schema", {
-          model: modelName,
-          reason: groqErr instanceof Error ? groqErr.message : String(groqErr),
-        });
-        const simplified = createSimplifiedTools({
-          chatId,
-          userId: env().TELEGRAM_ALLOWED_USER_ID,
-          store: this.store,
-          dispatcher: this.dispatcher ?? undefined,
-          scheduler: this.scheduler ?? undefined,
-          turnState,
-        });
-        return runGeneration(modelToUse, simplified);
-      }
-    };
-
-    try {
-      const res = await runWithGroqSchemaRetry(this.model, primaryProvider, primaryModelName);
-      responseText = res.text;
-      dbResponseText = res.text;
-      tokensUsed = res.tokensUsed;
-      logger.info("llm_request_completed", {
-        provider: primaryProvider,
-        model: primaryModelName,
-        tokensUsed,
-        durationMs: Date.now() - startTime,
-        isFallback: false,
-      });
-    } catch (primaryErr) {
-      if (this.fallbacks.length > 0 && isRetriableModelError(primaryErr)) {
-        const primaryReason = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-        logger.warn("model_failover", {
-          fromProvider: primaryProvider,
-          fromModel: primaryModelName,
-          reason: primaryReason,
-        });
-
-        let failoverSucceeded = false;
-        let lastErr = primaryErr;
-
-        for (const fallback of this.fallbacks) {
-          if (turnDeadline - Date.now() <= 1_000) {
-            logger.warn("model_failover_budget_exhausted", {
-              skippedProvider: fallback.provider,
-            });
-            break;
+        try {
+          return await runGeneration(modelToUse, attemptCtx.abortSignal, attemptCtx.remainingMs);
+        } catch (groqErr) {
+          if (isRetriableModelError(groqErr) || !isGroqSchemaError(groqErr)) {
+            throw groqErr;
           }
-          const fallbackStart = Date.now();
-          try {
-            logger.info("model_fallback_attempt", {
-              provider: fallback.provider,
-              model: fallback.modelName,
-            });
-
-            const res = await runWithGroqSchemaRetry(
-              fallback.model,
-              fallback.provider,
-              fallback.modelName
-            );
-
-            // Keep user-facing fallback notice while persisting clean reply in conversation history
-            dbResponseText = res.text;
-            responseText = `${res.text}\n\n_(⚡ Served via ${fallback.provider} fallback)_`;
-            tokensUsed = res.tokensUsed;
-            failoverSucceeded = true;
-
-            logger.info("llm_request_completed", {
-              provider: fallback.provider,
-              model: fallback.modelName,
-              tokensUsed,
-              durationMs: Date.now() - fallbackStart,
-              isFallback: true,
-              fallbackReason: primaryReason,
-            });
-            break;
-          } catch (fallbackErr) {
-            logger.warn("model_fallback_failed", {
-              provider: fallback.provider,
-              model: fallback.modelName,
-              error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
-            });
-            lastErr = fallbackErr;
+          const retryUsage = await checkAndIncrementUsage("llm");
+          if (!retryUsage.allowed) {
+            throw new Error(retryUsage.error ?? "Daily LLM call limit reached during retry.");
           }
-        }
-
-        if (!failoverSucceeded) {
-          logger.error("all_models_down", {
-            error: lastErr instanceof Error ? lastErr.message : String(lastErr),
-            attempted: [primaryProvider, ...this.fallbacks.map((f) => f.provider)],
+          logger.warn("groq_retry_with_simpler_schema", {
+            model: attemptCtx.modelName,
+            reason: groqErr instanceof Error ? groqErr.message : String(groqErr),
           });
-          await sendCriticalAlert("all_models_down", lastErr, {
-            attempted: [primaryProvider, ...this.fallbacks.map((f) => f.provider)],
+          const simplified = createSimplifiedTools({
+            chatId,
+            userId: env().TELEGRAM_ALLOWED_USER_ID,
+            store: this.store,
+            dispatcher: this.dispatcher ?? undefined,
+            scheduler: this.scheduler ?? undefined,
+            turnState,
           });
-          throw lastErr;
+          return runGeneration(
+            modelToUse,
+            attemptCtx.abortSignal,
+            attemptCtx.remainingMs,
+            simplified
+          );
         }
-      } else {
-        logger.error("llm_request_failed", {
-          provider: primaryProvider,
-          model: primaryModelName,
-          error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
-        });
-        if (this.fallbacks.length === 0 && isRetriableModelError(primaryErr)) {
-          await sendCriticalAlert("all_models_down", primaryErr, {
-            provider: primaryProvider,
-            model: primaryModelName,
-          });
-        }
-        throw primaryErr;
+      },
+      {
+        model: this.model,
+        fallbacks: this.fallbacks,
+        timeoutMs: this.timeoutMs,
+        skipInitialQuotaCheck: true,
+        alertOnAllDown: true,
+        primaryProvider,
+        primaryModelName,
+        isRetriable: (err) => !abortedByQuotaCap && isRetriableModelError(err),
+        logLifecycle: true,
+        extractTokensUsed: (res) => res.tokensUsed,
       }
+    );
+
+    if (!outcome.ok) {
+      if (outcome.reason === "quota_exceeded") {
+        throw new Error(outcome.message);
+      }
+      throw outcome.error;
     }
+
+    const dbResponseText = outcome.value.text;
+    const responseText = outcome.isFallback
+      ? `${outcome.value.text}\n\n_(⚡ Served via ${outcome.provider} fallback)_`
+      : outcome.value.text;
+    const tokensUsed = outcome.value.tokensUsed;
 
     // 8. Persist clean assistant response (without fallback badge) with token metrics
     await this.store.saveMessage(conversationId, "assistant", dbResponseText || responseText, {

@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { validateEnv } from "./config/env.js";
 import { createBot } from "./bot/bot.js";
 import { initScheduler } from "./services/scheduler.service.js";
@@ -5,20 +6,16 @@ import {
   startHealthServer,
   setHealthShuttingDown,
   waitForHealthServerReady,
+  registerNotFoundHandler,
 } from "./health.js";
 import { webhookCallback } from "grammy";
 import { setAlertDispatcher } from "./services/alert.service.js";
-import { redactSecrets, stripHtmlTags } from "./utils/sanitize.js";
+import { redactSecrets } from "./utils/sanitize.js";
+import { sendHtmlWithFallback } from "./utils/telegram.js";
 
-const MAX_TELEGRAM_LENGTH = 4096;
 const WEBHOOK_DEDUP_TTL_MS = 10 * 60_000;
 const WEBHOOK_DEDUP_MAX_SIZE = 500;
 const WEBHOOK_TIMEOUT_MS = 55_000;
-
-function truncateForTelegram(text: string): string {
-  if (text.length <= MAX_TELEGRAM_LENGTH) return text;
-  return `${text.slice(0, MAX_TELEGRAM_LENGTH - 32)}\n... [truncated]`;
-}
 
 /**
  * Bounded TTL cache for Telegram update_id deduplication in webhook mode.
@@ -117,17 +114,11 @@ async function main() {
   // 5. Connect alert dispatcher for critical rate-limited Telegram alerts
   setAlertDispatcher({
     async sendAlert(message: string) {
-      const safeHtml = truncateForTelegram(redactSecrets(message));
-      await bot.api
-        .sendMessage(envConfig.TELEGRAM_ALLOWED_USER_ID, safeHtml, {
-          parse_mode: "HTML",
-        })
-        .catch(async () => {
-          await bot.api.sendMessage(
-            envConfig.TELEGRAM_ALLOWED_USER_ID,
-            truncateForTelegram(stripHtmlTags(safeHtml))
-          );
-        });
+      await sendHtmlWithFallback(
+        bot.api,
+        envConfig.TELEGRAM_ALLOWED_USER_ID,
+        redactSecrets(message)
+      );
     },
   });
 
@@ -141,10 +132,28 @@ async function main() {
     const webhookSecret = envConfig.TELEGRAM_WEBHOOK_SECRET;
     const deduplicator = createUpdateIdDeduplicator();
 
-    // Deduplicate retried Telegram webhook deliveries before invoking grammY
+    const isValidWebhookSecret = (provided: string | undefined, expected: string | undefined): boolean => {
+      if (!expected || !provided) return false;
+      const providedBuf = Buffer.from(provided);
+      const expectedBuf = Buffer.from(expected);
+      if (providedBuf.length !== expectedBuf.length) return false;
+      return timingSafeEqual(providedBuf, expectedBuf);
+    };
+
+    // Deduplicate retried Telegram webhook deliveries only AFTER verifying the webhook secret
+    // so unauthenticated callers cannot poison the deduplication cache.
     healthApp.use(webhookPath, (req, res, next) => {
+      if (req.method !== "POST") {
+        next();
+        return;
+      }
+      const headerToken = req.header("x-telegram-bot-api-secret-token");
+      if (!isValidWebhookSecret(headerToken, webhookSecret)) {
+        next();
+        return;
+      }
       const updateId = req.body?.update_id;
-      if (typeof updateId === "number" && deduplicator.isDuplicate(updateId)) {
+      if (typeof updateId === "number" && Number.isInteger(updateId) && deduplicator.isDuplicate(updateId)) {
         res.status(200).send("OK");
         return;
       }
@@ -161,6 +170,8 @@ async function main() {
       })
     );
 
+    registerNotFoundHandler(healthApp);
+
     const webhookBaseUrl = envConfig.WEBHOOK_URL.replace(/\/+$/, "");
     await bot.api.setWebhook(`${webhookBaseUrl}${webhookPath}`, {
       allowed_updates: ["message", "callback_query"],
@@ -169,6 +180,7 @@ async function main() {
 
     console.log(`✅ Webhook set to: ${webhookBaseUrl}${webhookPath}`);
   } else {
+    registerNotFoundHandler(healthApp);
     console.log("⚡ Starting FRIDAY in Long Polling mode (dev / standalone)...");
     try {
       const webhookInfo = await bot.api.getWebhookInfo();

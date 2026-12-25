@@ -2,7 +2,7 @@ import type { Bot } from "grammy";
 import { switchSession, deleteSession } from "../../services/session.service.js";
 import { getDataStore } from "../../db/datastore-provider.js";
 import { escapeHtml } from "../../utils/sanitize.js";
-import { replyHtmlSafe } from "../../utils/telegram.js";
+import { editHtmlSafe, replyHtmlSafe } from "../../utils/telegram.js";
 
 export function registerSessionCallbacks(bot: Bot): void {
   // Callback query handlers for session management
@@ -15,18 +15,10 @@ export function registerSessionCallbacks(bot: Bot): void {
       const switched = await switchSession(chatId, sessionId);
       await ctx.answerCallbackQuery({ text: "Session switched!" });
       const title = switched.title ?? "Untitled Session";
-      await ctx
-        .editMessageText(
-          `🔄 <b>Switched active session to:</b> <i>${escapeHtml(title)}</i>\nContext restored. You can continue this discussion now, Boss!`,
-          { parse_mode: "HTML" }
-        )
-        .catch(async () => {
-          await ctx
-            .editMessageText(
-              `🔄 Switched active session to: ${title}\nContext restored. You can continue this discussion now, Boss!`
-            )
-            .catch(() => {});
-        });
+      await editHtmlSafe(
+        ctx,
+        `🔄 <b>Switched active session to:</b> <i>${escapeHtml(title)}</i>\nContext restored. You can continue this discussion now, Boss!`
+      );
     } catch (err) {
       console.error("[bot:session_switch] Error switching session:", err);
       await ctx.answerCallbackQuery({ text: "Failed to switch session." }).catch(() => {});
@@ -88,13 +80,7 @@ export function registerSessionCallbacks(bot: Bot): void {
     try {
       await deleteSession(sessionId, undefined, chatId);
       await ctx.answerCallbackQuery({ text: "Session deleted." });
-      await ctx
-        .editMessageText("🗑️ <b>Session and its messages deleted.</b>", {
-          parse_mode: "HTML",
-        })
-        .catch(async () => {
-          await ctx.editMessageText("🗑️ Session and its messages deleted.").catch(() => {});
-        });
+      await editHtmlSafe(ctx, "🗑️ <b>Session and its messages deleted.</b>");
     } catch (err) {
       console.error("[bot:session_delete] Error deleting session:", err);
       await ctx.answerCallbackQuery({ text: "Failed to delete session." }).catch(() => {});

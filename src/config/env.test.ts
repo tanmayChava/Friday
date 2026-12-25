@@ -229,4 +229,26 @@ describe("EnvSchema - TELEGRAM_WEBHOOK_SECRET and WEBHOOK_URL rules", () => {
     });
     expect(badPort.success).toBe(false);
   });
+
+  it("rejects invalid USER_TIMEZONE, BRIEFING_TIME, non-integer caps, and invalid webhook secret characters", () => {
+    expect(
+      EnvSchema.safeParse({ ...baseValidEnv, USER_TIMEZONE: "Mars/Olympus_Mons" }).success
+    ).toBe(false);
+
+    expect(
+      EnvSchema.safeParse({ ...baseValidEnv, BRIEFING_TIME: "25:99" }).success
+    ).toBe(false);
+
+    expect(
+      EnvSchema.safeParse({ ...baseValidEnv, DAILY_LLM_CALL_CAP: "10.5" }).success
+    ).toBe(false);
+
+    expect(
+      EnvSchema.safeParse({
+        ...baseValidEnv,
+        WEBHOOK_URL: "https://friday.up.railway.app",
+        TELEGRAM_WEBHOOK_SECRET: "bad secret with spaces+symbols=",
+      }).success
+    ).toBe(false);
+  });
 });

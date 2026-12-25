@@ -1,5 +1,6 @@
 import { env } from "../config/env.js";
 import { logger } from "../utils/logger.js";
+import { getCachedDateTimeFormat } from "../utils/time.js";
 import { sendCriticalAlert } from "./alert.service.js";
 import type { DataStore } from "../db/datastore.js";
 
@@ -22,7 +23,6 @@ let _currentUsage: DailyUsageRecord = {
 };
 
 let _persistenceStore: DataStore | null = null;
-const dateFormatters = new Map<string, Intl.DateTimeFormat>();
 
 export function setCostTrackerStore(store: DataStore | null): void {
   _persistenceStore = store;
@@ -72,16 +72,7 @@ function persistUsageAsync(resource: TrackedResource, amount: number, date: stri
 function getTodayDateStr(): string {
   try {
     const tz = env().USER_TIMEZONE || "Asia/Kolkata";
-    let fmt = dateFormatters.get(tz);
-    if (!fmt) {
-      fmt = new Intl.DateTimeFormat("en-CA", { timeZone: tz });
-      if (dateFormatters.size >= 32) {
-        const oldest = dateFormatters.keys().next().value;
-        if (oldest !== undefined) dateFormatters.delete(oldest);
-      }
-      dateFormatters.set(tz, fmt);
-    }
-    return fmt.format(new Date());
+    return getCachedDateTimeFormat("en-CA", { timeZone: tz }).format(new Date());
   } catch {
     return new Date().toISOString().split("T")[0];
   }

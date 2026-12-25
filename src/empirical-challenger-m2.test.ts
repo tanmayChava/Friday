@@ -1,8 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import {
-  ProactiveScheduler,
-  isLowQualityTitle,
-} from "./services/scheduler.service.js";
+import { ProactiveScheduler } from "./services/scheduler.service.js";
+import { isLowQualityTitle } from "./services/briefing.service.js";
 import {
   sendCriticalAlert,
   setAlertDispatcher,
