@@ -1,17 +1,23 @@
 import { generateText, type LanguageModel } from "ai";
+import { z } from "zod";
 import { env } from "../config/env.js";
 import type { DataStore } from "../db/datastore.js";
 import { getDataStore } from "../db/datastore-provider.js";
 import type { Memory } from "../db/schema.js";
-import { getModel, getFallbackChain, isRetriableModelError } from "./model.service.js";
+import { runWithModelFailover } from "./model.service.js";
 import { sendCriticalAlert } from "./alert.service.js";
-import { checkAndIncrementUsage } from "./cost-tracker.service.js";
 import { redactSecrets } from "../utils/sanitize.js";
 
 export const EMBEDDING_MODEL = "gemini-embedding-2";
 const SUPERSEDE_THRESHOLD = 0.85;
 const EMBEDDING_TIMEOUT_MS = 12_000;
 const CONTRADICTION_TIMEOUT_MS = 12_000;
+
+export const EmbeddingResponseSchema = z.object({
+  embedding: z.object({
+    values: z.array(z.number().finite()).min(1),
+  }),
+});
 
 /**
  * Verifies whether a new memory fact contradicts, replaces, or invalidates an existing memory fact.
@@ -39,37 +45,23 @@ Respond with CONTRADICT if the new statement replaces, invalidates, or directly 
 Respond with COMPATIBLE if both statements can be simultaneously true or are complementary preferences/details (e.g. "User likes coffee" and "User likes tea").
 Respond with ONLY: CONTRADICT or COMPATIBLE.`;
 
-  const candidates: LanguageModel[] = model
-    ? [model]
-    : [getModel(), ...getFallbackChain().map((f) => f.model)];
-
-  for (const activeModel of candidates) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("Contradiction check timed out")), CONTRADICTION_TIMEOUT_MS);
-    try {
-      const usageCheck = await checkAndIncrementUsage("llm");
-      if (!usageCheck.allowed) {
-        return false;
-      }
-
+  const outcome = await runWithModelFailover(
+    async (activeModel, { abortSignal }) => {
       const result = await generateText({
         model: activeModel,
         prompt,
         maxSteps: 1,
-        abortSignal: controller.signal,
+        abortSignal,
       });
       return result.text.trim().toUpperCase().includes("CONTRADICT");
-    } catch (err) {
-      if (!model && isRetriableModelError(err)) {
-        continue;
-      }
-      return false;
-    } finally {
-      clearTimeout(timer);
+    },
+    {
+      model,
+      timeoutMs: CONTRADICTION_TIMEOUT_MS,
     }
-  }
+  );
 
-  return false;
+  return outcome.ok ? outcome.value : false;
 }
 
 /**
@@ -115,22 +107,23 @@ export async function generateEmbedding(text: string): Promise<number[]> {
       );
     }
 
-    let data: any;
+    let rawData: unknown;
     try {
-      data = await response.json();
+      rawData = await response.json();
     } catch (parseErr) {
       throw new Error(
         `Failed to parse embedding API response (${response.status}): ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`
       );
     }
 
-    if (!data?.embedding?.values || !Array.isArray(data.embedding.values)) {
+    const parsed = EmbeddingResponseSchema.safeParse(rawData);
+    if (!parsed.success) {
       throw new Error(
-        `Invalid embedding response format: expected embedding.values array, received ${JSON.stringify(data).slice(0, 200)}`
+        `Invalid embedding response format: expected embedding.values array of finite numbers, received ${JSON.stringify(rawData).slice(0, 200)}`
       );
     }
 
-    return data.embedding.values;
+    return parsed.data.embedding.values;
   } catch (err) {
     if (err instanceof Error) {
       err.message = redactSecrets(err.message);
@@ -263,19 +256,4 @@ export async function listMemories(limit = 20): Promise<Memory[]> {
 export async function deleteMemory(memoryId: string): Promise<void> {
   const store = getDataStore();
   return store.deleteMemory(memoryId, env().TELEGRAM_ALLOWED_USER_ID);
-}
-
-export async function buildMemoryContext(
-  userMessage: string
-): Promise<string | null> {
-  try {
-    const memories = await searchMemories(userMessage, 5);
-    if (memories.length === 0) return null;
-
-    const lines = formatMemoryLines(memories);
-    return `## Relevant memories about the user:\n${lines}`;
-  } catch (err) {
-    console.warn("[memory] buildMemoryContext failed:", err);
-    return null;
-  }
 }

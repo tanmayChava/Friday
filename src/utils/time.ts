@@ -46,28 +46,45 @@ export function parseTimeString(input: string): string {
   );
 }
 
-const tzDateTimeFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const cachedFormatters = new Map<string, Intl.DateTimeFormat>();
+const MAX_CACHED_FORMATTERS = 64;
+
+/**
+ * Returns a bounded-LRU cached Intl.DateTimeFormat instance keyed by locale,
+ * timezone, and formatting options to avoid repeated formatter construction.
+ */
+export function getCachedDateTimeFormat(
+  locale: string,
+  options: Intl.DateTimeFormatOptions
+): Intl.DateTimeFormat {
+  const key = `${locale}|${JSON.stringify(options)}`;
+  let formatter = cachedFormatters.get(key);
+  if (formatter) {
+    // Refresh insertion order for true LRU eviction
+    cachedFormatters.delete(key);
+    cachedFormatters.set(key, formatter);
+    return formatter;
+  }
+  formatter = new Intl.DateTimeFormat(locale, options);
+  if (cachedFormatters.size >= MAX_CACHED_FORMATTERS) {
+    const oldestKey = cachedFormatters.keys().next().value;
+    if (oldestKey !== undefined) cachedFormatters.delete(oldestKey);
+  }
+  cachedFormatters.set(key, formatter);
+  return formatter;
+}
 
 function getTzDateTimeFormatter(timezone: string): Intl.DateTimeFormat {
-  let formatter = tzDateTimeFormatterCache.get(timezone);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat("en-US", {
-      timeZone: timezone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hourCycle: "h23",
-    });
-    if (tzDateTimeFormatterCache.size >= 64) {
-      const oldestKey = tzDateTimeFormatterCache.keys().next().value;
-      if (oldestKey !== undefined) tzDateTimeFormatterCache.delete(oldestKey);
-    }
-    tzDateTimeFormatterCache.set(timezone, formatter);
-  }
-  return formatter;
+  return getCachedDateTimeFormat("en-US", {
+    timeZone: timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
 }
 
 function getTimezoneOffsetMs(timezone: string, utcMs: number): number {

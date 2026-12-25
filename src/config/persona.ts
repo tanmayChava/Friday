@@ -1,4 +1,5 @@
 import { env } from "./env.js";
+import { getCachedDateTimeFormat } from "../utils/time.js";
 
 export interface RegisteredCapability {
   name: string;
@@ -57,45 +58,25 @@ export function buildCapabilitiesSection(userName: string): string {
   return `## Capabilities\nYou have access to the following tools. Use them proactively when they would help:\n${items}`;
 }
 
-const promptDateFormatterCache = new Map<string, Intl.DateTimeFormat>();
-const promptTimeFormatterCache = new Map<string, Intl.DateTimeFormat>();
-
 function getPromptFormatters(timezone: string): {
   dateFormatter: Intl.DateTimeFormat;
   timeFormatter: Intl.DateTimeFormat;
 } {
-  let dateFormatter = promptDateFormatterCache.get(timezone);
-  if (!dateFormatter) {
-    dateFormatter = new Intl.DateTimeFormat("en-US", {
+  return {
+    dateFormatter: getCachedDateTimeFormat("en-US", {
       timeZone: timezone,
       weekday: "long",
       year: "numeric",
       month: "long",
       day: "numeric",
-    });
-    if (promptDateFormatterCache.size >= 32) {
-      const oldest = promptDateFormatterCache.keys().next().value;
-      if (oldest !== undefined) promptDateFormatterCache.delete(oldest);
-    }
-    promptDateFormatterCache.set(timezone, dateFormatter);
-  }
-
-  let timeFormatter = promptTimeFormatterCache.get(timezone);
-  if (!timeFormatter) {
-    timeFormatter = new Intl.DateTimeFormat("en-US", {
+    }),
+    timeFormatter: getCachedDateTimeFormat("en-US", {
       timeZone: timezone,
       hour12: false,
       hour: "2-digit",
       minute: "2-digit",
-    });
-    if (promptTimeFormatterCache.size >= 32) {
-      const oldest = promptTimeFormatterCache.keys().next().value;
-      if (oldest !== undefined) promptTimeFormatterCache.delete(oldest);
-    }
-    promptTimeFormatterCache.set(timezone, timeFormatter);
-  }
-
-  return { dateFormatter, timeFormatter };
+    }),
+  };
 }
 
 /**

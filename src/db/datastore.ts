@@ -10,6 +10,25 @@ import type {
   HistorySearchResult,
 } from "./schema.js";
 
+export const ACTIVE_SESSION_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const CONTEXT_BRIDGE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+export const BRIEFING_CLAIM_LEASE_MS = 120_000;
+
+/**
+ * Shared keyword query tokenizer used by both Supabase and in-memory adapters
+ * so keyword matching stays consistent across production and tests.
+ */
+export function tokenizeKeywordQuery(query: string, minLength = 2, maxTokens = 6): string[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  return trimmed
+    .toLowerCase()
+    .split(/\s+/)
+    .map((w) => w.replace(/[,()"\\]/g, "").trim())
+    .filter((w) => w.length >= minLength)
+    .slice(0, maxTokens);
+}
+
 export interface DataStore {
   // ─── Conversations & Messages ──────────────────────────
   getOrCreateConversation(chatId: number): Promise<string>;

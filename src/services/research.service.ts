@@ -1,13 +1,52 @@
+import { z } from "zod";
 import { env } from "../config/env.js";
 import { checkAndIncrementUsage } from "./cost-tracker.service.js";
 import { redactSecrets } from "../utils/sanitize.js";
 
 const TAVILY_FETCH_TIMEOUT_MS = 15_000;
 
+export const TavilyResultItemSchema = z.object({
+  title: z.string().optional(),
+  url: z.string().optional(),
+  content: z.string().optional(),
+  published_date: z.string().nullish(),
+  score: z.number().finite().optional(),
+});
+
+export const TavilySearchResponseSchema = z.object({
+  answer: z.string().nullish(),
+  results: z.array(TavilyResultItemSchema).default([]),
+});
+
+export type TavilySearchResponse = z.infer<typeof TavilySearchResponseSchema>;
+
+function sanitizeHttpUrl(rawUrl?: string): string {
+  if (!rawUrl) return "";
+  const trimmed = rawUrl.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : "";
+}
+
 export interface WebSearchOptions {
   maxResults?: number;
   topic?: "general" | "news";
   days?: number;
+  includeAnswer?: boolean;
+  includeDomains?: string[];
+  excludeDomains?: string[];
+  apiKey?: string;
+}
+
+export interface TavilySearchOutcome {
+  status: "ok" | "quota_exceeded" | "error";
+  answer: string | null;
+  results: Array<{
+    title?: string;
+    url: string;
+    content?: string;
+    published_date?: string;
+    score?: number;
+  }>;
+  error?: string;
 }
 
 export interface WebSearchResultItem {
@@ -22,28 +61,29 @@ export interface WebSearchResult {
   results: WebSearchResultItem[];
 }
 
-export async function webSearchAction(
+/**
+ * Single deep Tavily HTTP client enforcing daily quota gating, request timeout,
+ * secret redaction, response schema validation, and http(s) URL sanitization.
+ */
+export async function executeTavilySearch(
   query: string,
-  optionsOrMaxResults: number | WebSearchOptions = 5
-): Promise<WebSearchResult> {
-  const { TAVILY_API_KEY } = env();
+  options: WebSearchOptions = {}
+): Promise<TavilySearchOutcome> {
+  const apiKey = options.apiKey ?? env().TAVILY_API_KEY;
   const trimmed = query.trim();
   if (!trimmed) {
-    throw new Error("Search query cannot be empty.");
+    return { status: "error", answer: null, results: [], error: "Search query cannot be empty." };
   }
 
   const usageCheck = await checkAndIncrementUsage("tavily");
   if (!usageCheck.allowed) {
     return {
-      answer: usageCheck.error ?? "Daily web search limit reached. Search is paused until tomorrow.",
+      status: "quota_exceeded",
+      answer: null,
       results: [],
+      error: usageCheck.error ?? "Daily web search limit reached. Search is paused until tomorrow.",
     };
   }
-
-  const options: WebSearchOptions =
-    typeof optionsOrMaxResults === "number"
-      ? { maxResults: optionsOrMaxResults }
-      : optionsOrMaxResults;
 
   const rawMaxResults = options.maxResults ?? 5;
   const maxResults = Math.min(20, Math.max(1, Math.round(rawMaxResults)));
@@ -58,7 +98,7 @@ export async function webSearchAction(
     query: trimmed,
     max_results: maxResults,
     search_depth: "basic",
-    include_answer: true,
+    include_answer: options.includeAnswer ?? true,
     include_raw_content: false,
   };
 
@@ -67,6 +107,12 @@ export async function webSearchAction(
     payload.days = days ?? 1;
   } else if (days !== undefined) {
     payload.days = days;
+  }
+  if (options.includeDomains && options.includeDomains.length > 0) {
+    payload.include_domains = options.includeDomains;
+  }
+  if (options.excludeDomains && options.excludeDomains.length > 0) {
+    payload.exclude_domains = options.excludeDomains;
   }
 
   const controller = new AbortController();
@@ -80,42 +126,97 @@ export async function webSearchAction(
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${TAVILY_API_KEY}`,
+        Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeMsg = redactSecrets(apiKey ? rawMsg.replaceAll(apiKey, "[REDACTED]") : rawMsg);
+    return { status: "error", answer: null, results: [], error: safeMsg };
   } finally {
     clearTimeout(timeoutId);
   }
 
   if (!response.ok) {
     const errBody = await response.text().catch(() => "");
-    const rawRedacted = TAVILY_API_KEY ? errBody.replaceAll(TAVILY_API_KEY, "[REDACTED]") : errBody;
+    const rawRedacted = apiKey ? errBody.replaceAll(apiKey, "[REDACTED]") : errBody;
     const safeErrBody = redactSecrets(rawRedacted);
-    throw new Error(
-      `Tavily search failed (${response.status} ${response.statusText}): ${safeErrBody}`
-    );
+    return {
+      status: "error",
+      answer: null,
+      results: [],
+      error: `Tavily search failed (${response.status} ${response.statusText}): ${safeErrBody}`,
+    };
   }
 
-  let data: any;
+  let rawData: unknown;
   try {
-    data = await response.json();
+    rawData = await response.json();
   } catch (err) {
-    throw new Error(
-      `Failed to parse Tavily search response: ${err instanceof Error ? err.message : String(err)}`
-    );
+    return {
+      status: "error",
+      answer: null,
+      results: [],
+      error: `Failed to parse Tavily search response: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
 
-  const rawResults = Array.isArray(data?.results) ? data.results : [];
+  const parsed = TavilySearchResponseSchema.safeParse(rawData);
+  if (!parsed.success) {
+    return {
+      status: "error",
+      answer: null,
+      results: [],
+      error: `Invalid Tavily search response shape: ${parsed.error.issues.map((i) => `${i.path.join(".") || "root"}: ${i.message}`).join("; ")}`,
+    };
+  }
 
   return {
-    answer: typeof data?.answer === "string" ? data.answer : null,
-    results: rawResults.map((r: any) => ({
-      title: typeof r?.title === "string" ? r.title : "Untitled",
-      url: typeof r?.url === "string" ? r.url : "",
-      snippet: typeof r?.content === "string" ? r.content.slice(0, 600) : "",
-      publishedDate: typeof r?.published_date === "string" ? r.published_date : null,
+    status: "ok",
+    answer: parsed.data.answer ?? null,
+    results: parsed.data.results.map((r) => ({
+      title: r.title,
+      url: sanitizeHttpUrl(r.url),
+      content: r.content,
+      published_date: r.published_date ?? undefined,
+      score: r.score,
+    })),
+  };
+}
+
+export async function webSearchAction(
+  query: string,
+  optionsOrMaxResults: number | WebSearchOptions = 5
+): Promise<WebSearchResult> {
+  if (!query.trim()) {
+    throw new Error("Search query cannot be empty.");
+  }
+
+  const options: WebSearchOptions =
+    typeof optionsOrMaxResults === "number"
+      ? { maxResults: optionsOrMaxResults }
+      : optionsOrMaxResults;
+
+  const outcome = await executeTavilySearch(query, options);
+  if (outcome.status === "quota_exceeded") {
+    return {
+      answer: outcome.error ?? "Daily web search limit reached. Search is paused until tomorrow.",
+      results: [],
+    };
+  }
+  if (outcome.status === "error") {
+    throw new Error(outcome.error ?? "Tavily search failed.");
+  }
+
+  return {
+    answer: outcome.answer,
+    results: outcome.results.map((r) => ({
+      title: r.title?.trim() ? r.title : "Untitled",
+      url: r.url,
+      snippet: (r.content ?? "").slice(0, 600),
+      publishedDate: r.published_date ?? null,
     })),
   };
 }

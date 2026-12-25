@@ -3,8 +3,27 @@ import express from "express";
 import { env } from "./config/env.js";
 import { getDataStore } from "./db/datastore-provider.js";
 import type { DataStore } from "./db/datastore.js";
+import { redactSecrets } from "./utils/sanitize.js";
 
 const READY_CHECK_TIMEOUT_MS = 5_000;
+
+export interface APIErrorBody {
+  error: {
+    code: string;
+    message: string;
+    details?: unknown;
+  };
+}
+
+export function createAPIError(
+  code: string,
+  message: string,
+  details?: unknown
+): APIErrorBody {
+  return {
+    error: details === undefined ? { code, message } : { code, message, details },
+  };
+}
 
 let _isShuttingDown = false;
 
@@ -14,6 +33,50 @@ export function setHealthShuttingDown(value: boolean): void {
 
 export function isHealthShuttingDown(): boolean {
   return _isShuttingDown;
+}
+
+/**
+ * Express error-handling middleware that formats malformed JSON (400),
+ * oversized payloads (413), and unexpected errors (500) using APIErrorBody.
+ */
+export function apiErrorMiddleware(
+  err: unknown,
+  _req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const status =
+    typeof err === "object" && err !== null && "status" in err
+      ? (err as { status?: unknown }).status
+      : undefined;
+  const errType =
+    typeof err === "object" && err !== null && "type" in err
+      ? (err as { type?: unknown }).type
+      : undefined;
+
+  if (err instanceof SyntaxError && status === 400) {
+    res
+      .status(400)
+      .json(createAPIError("MALFORMED_JSON", "Request body contains invalid JSON."));
+    return;
+  }
+  if (status === 413 || errType === "entity.too.large") {
+    res
+      .status(413)
+      .json(createAPIError("PAYLOAD_TOO_LARGE", "Request body exceeds maximum allowed size."));
+    return;
+  }
+  const safeErr = redactSecrets(
+    err instanceof Error ? err.stack ?? err.message : String(err)
+  );
+  console.error("[http] Unhandled request error:", safeErr);
+  res
+    .status(500)
+    .json(createAPIError("INTERNAL_ERROR", "An unexpected internal error occurred."));
 }
 
 /**
@@ -89,7 +152,7 @@ export function createHealthApp(store?: DataStore): express.Express {
         status: "unhealthy",
         service: "friday-ai-assistant",
         database: "disconnected",
-        error: "Database check failed",
+        ...createAPIError("DATABASE_UNAVAILABLE", "Database check failed."),
         timestamp: new Date().toISOString(),
         uptime: process.uptime(),
       });
@@ -102,21 +165,23 @@ export function createHealthApp(store?: DataStore): express.Express {
     res.status(200).send("FRIDAY AI Assistant is running.");
   });
 
-  // Global boundary error handler for malformed request payloads
-  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (err instanceof SyntaxError && "status" in err && (err as any).status === 400) {
-      res.status(400).json({
-        error: {
-          code: "MALFORMED_JSON",
-          message: "Request body contains invalid JSON.",
-        },
-      });
-      return;
-    }
-    next(err);
-  });
+  // Global boundary error handler for malformed JSON, oversized payloads, and unexpected errors
+  app.use(apiErrorMiddleware);
 
   return app;
+}
+
+/**
+ * Registers catch-all JSON 404 and error handlers. Call after mounting dynamic
+ * routes (such as the Telegram webhook) so all paths follow the APIError contract.
+ */
+export function registerNotFoundHandler(app: express.Express): void {
+  app.use((_req, res) => {
+    res
+      .status(404)
+      .json(createAPIError("NOT_FOUND", "The requested endpoint does not exist."));
+  });
+  app.use(apiErrorMiddleware);
 }
 
 export interface HealthServerHandle {

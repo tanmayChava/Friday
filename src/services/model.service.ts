@@ -2,6 +2,9 @@ import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
 import type { LanguageModel } from "ai";
 import { DEFAULT_GEMINI_MODEL, DEFAULT_GROQ_MODEL, DEFAULT_OPENAI_MODEL, env } from "../config/env.js";
+import { checkAndIncrementUsage } from "./cost-tracker.service.js";
+import { sendCriticalAlert } from "./alert.service.js";
+import { logger } from "../utils/logger.js";
 
 const RETIRED_GEMINI_MODELS = new Set([
   "gemini-2.0-flash",
@@ -47,23 +50,20 @@ export function getEffectiveProvider(
 }
 
 /**
+ * Returns the configured model name for an explicit provider without checking API key availability.
+ */
+export function getModelNameForProvider(provider: "gemini" | "groq" | "openai"): string {
+  const { GEMINI_MODEL, GROQ_MODEL, OPENAI_MODEL } = env();
+  if (provider === "groq") return GROQ_MODEL || DEFAULT_GROQ_MODEL;
+  if (provider === "openai") return OPENAI_MODEL || DEFAULT_OPENAI_MODEL;
+  return resolveGeminiModel(GEMINI_MODEL);
+}
+
+/**
  * Returns the active model name for the effective (or overridden) provider.
  */
 export function getConfiguredModelName(providerOverride?: "gemini" | "groq" | "openai"): string {
-  const {
-    GEMINI_MODEL,
-    GROQ_MODEL,
-    OPENAI_MODEL,
-  } = env();
-  const provider = getEffectiveProvider(providerOverride);
-
-  if (provider === "groq") {
-    return GROQ_MODEL || DEFAULT_GROQ_MODEL;
-  }
-  if (provider === "openai") {
-    return OPENAI_MODEL || DEFAULT_OPENAI_MODEL;
-  }
-  return resolveGeminiModel(GEMINI_MODEL);
+  return getModelNameForProvider(getEffectiveProvider(providerOverride));
 }
 
 export function getModel(providerOverride?: "gemini" | "groq" | "openai"): LanguageModel {
@@ -203,4 +203,248 @@ export function isRetriableModelError(error: unknown): boolean {
   }
 
   return false;
+}
+
+// ─── Deep Model Runner (Deadline, Abort, Quota, Failover & Alerts) ───────────
+
+export interface ModelAttemptContext {
+  provider: string;
+  modelName: string;
+  isFallback: boolean;
+  abortSignal: AbortSignal;
+  remainingMs: number;
+}
+
+export interface RunWithModelFailoverOptions<T = unknown> {
+  /** Optional injected primary model (defaults to getModel()). */
+  model?: LanguageModel;
+  /** Optional fallback chain. When `model` is injected without `fallbacks`, defaults to `[]`. */
+  fallbacks?: FallbackModelDescriptor[];
+  /** Shared deadline budget across primary + fallback attempts. */
+  timeoutMs?: number;
+  /** Quota reserve passed to checkAndIncrementUsage("llm", { reserve }). */
+  quotaReserve?: number;
+  /** Set true only when caller already consumed the initial quota check for the first attempt. */
+  skipInitialQuotaCheck?: boolean;
+  /** Emit critical `all_models_down` alert when all retriable candidates fail. */
+  alertOnAllDown?: boolean;
+  /** Optional override for primary provider label in logs. */
+  primaryProvider?: string;
+  /** Optional override for primary model label in logs. */
+  primaryModelName?: string;
+  /** Optional predicate for failover eligibility (defaults to isRetriableModelError). */
+  isRetriable?: (error: unknown) => boolean;
+  /** Emit structured completion/failover logs (defaults to false for lightweight callers). */
+  logLifecycle?: boolean;
+  /** Optional extractor for token usage included in structured completion logs. */
+  extractTokensUsed?: (value: T) => number | undefined;
+}
+
+export type ModelRunResult<T> =
+  | {
+      ok: true;
+      value: T;
+      provider: string;
+      modelName: string;
+      isFallback: boolean;
+      fallbackReason?: string;
+    }
+  | {
+      ok: false;
+      reason: "quota_exceeded";
+      message: string;
+      attempted: string[];
+    }
+  | {
+      ok: false;
+      reason: "failed";
+      error: unknown;
+      attempted: string[];
+      isRetriable: boolean;
+    };
+
+/**
+ * Executes an LLM operation across primary and fallback model adapters under a
+ * single shared deadline budget, consistent per-attempt quota gating, abort
+ * cleanup, failover logging, and optional outage alerting.
+ */
+export async function runWithModelFailover<T>(
+  run: (model: LanguageModel, ctx: ModelAttemptContext) => Promise<T>,
+  options: RunWithModelFailoverOptions<T> = {}
+): Promise<ModelRunResult<T>> {
+  const timeoutMs = options.timeoutMs ?? 25_000;
+  const isRetriable = options.isRetriable ?? isRetriableModelError;
+  const hasInjectedModel = Boolean(options.model);
+  const effectivePrimary = getEffectiveProvider();
+  const primaryProvider = options.primaryProvider ?? effectivePrimary;
+  const primaryModelName =
+    options.primaryModelName ?? getConfiguredModelName(effectivePrimary);
+  const primaryModel = options.model ?? getModel();
+  const fallbacks =
+    options.fallbacks ?? (hasInjectedModel ? [] : getFallbackChain(effectivePrimary));
+
+  const candidates: Array<{
+    provider: string;
+    modelName: string;
+    model: LanguageModel;
+    isFallback: boolean;
+  }> = [
+    {
+      provider: primaryProvider,
+      modelName: primaryModelName,
+      model: primaryModel,
+      isFallback: false,
+    },
+    ...fallbacks.map((f) => ({
+      provider: f.provider,
+      modelName: f.modelName,
+      model: f.model,
+      isFallback: true,
+    })),
+  ];
+
+  const turnDeadline = Date.now() + timeoutMs;
+  const attempted: string[] = [];
+  let primaryReason: string | undefined;
+  let lastError: unknown;
+  let lastWasRetriable = false;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    const remainingMs = turnDeadline - Date.now();
+    if (remainingMs <= (i === 0 ? 0 : 1_000)) {
+      if (options.logLifecycle) {
+        logger.warn("model_failover_budget_exhausted", {
+          skippedProvider: candidate.provider,
+        });
+      }
+      if (i === 0) {
+        lastError = new Error(`LLM turn budget timed out after ${timeoutMs / 1000}s`);
+        lastWasRetriable = true;
+      }
+      break;
+    }
+
+    const shouldCheckQuota = !(i === 0 && options.skipInitialQuotaCheck);
+    if (shouldCheckQuota) {
+      const usageCheck = await checkAndIncrementUsage(
+        "llm",
+        options.quotaReserve !== undefined ? { reserve: options.quotaReserve } : undefined
+      );
+      if (!usageCheck.allowed) {
+        const message =
+          usageCheck.error ??
+          `Daily LLM call limit reached${i > 0 ? " during retry" : ""}.`;
+        return { ok: false, reason: "quota_exceeded", message, attempted };
+      }
+    }
+
+    if (candidate.isFallback && options.logLifecycle) {
+      logger.info("model_fallback_attempt", {
+        provider: candidate.provider,
+        model: candidate.modelName,
+      });
+    }
+
+    attempted.push(candidate.provider);
+    const attemptStart = Date.now();
+    const abortController = new AbortController();
+    const timer = setTimeout(() => {
+      abortController.abort(
+        new Error(`LLM response timed out after ${Math.round(remainingMs / 1000)}s`)
+      );
+    }, remainingMs);
+
+    try {
+      const value = await run(candidate.model, {
+        provider: candidate.provider,
+        modelName: candidate.modelName,
+        isFallback: candidate.isFallback,
+        abortSignal: abortController.signal,
+        remainingMs,
+      });
+
+      if (options.logLifecycle) {
+        const tokensUsed = options.extractTokensUsed?.(value);
+        logger.info("llm_request_completed", {
+          provider: candidate.provider,
+          model: candidate.modelName,
+          ...(tokensUsed !== undefined ? { tokensUsed } : {}),
+          durationMs: Date.now() - attemptStart,
+          isFallback: candidate.isFallback,
+          ...(candidate.isFallback && primaryReason ? { fallbackReason: primaryReason } : {}),
+        });
+      }
+
+      return {
+        ok: true,
+        value,
+        provider: candidate.provider,
+        modelName: candidate.modelName,
+        isFallback: candidate.isFallback,
+        fallbackReason: candidate.isFallback ? primaryReason : undefined,
+      };
+    } catch (err) {
+      lastError = err;
+      lastWasRetriable = isRetriable(err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+
+      if (i === 0) {
+        primaryReason = errMsg;
+        if (fallbacks.length > 0 && lastWasRetriable && options.logLifecycle) {
+          logger.warn("model_failover", {
+            fromProvider: candidate.provider,
+            fromModel: candidate.modelName,
+            reason: primaryReason,
+          });
+        }
+      } else if (options.logLifecycle) {
+        logger.warn("model_fallback_failed", {
+          provider: candidate.provider,
+          model: candidate.modelName,
+          error: errMsg,
+        });
+      }
+
+      if (!lastWasRetriable) {
+        if (options.logLifecycle) {
+          logger.error("llm_request_failed", {
+            provider: candidate.provider,
+            model: candidate.modelName,
+            error: errMsg,
+          });
+        }
+        return {
+          ok: false,
+          reason: "failed",
+          error: err,
+          attempted,
+          isRetriable: false,
+        };
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (options.alertOnAllDown && lastWasRetriable && attempted.length > 0) {
+    if (options.logLifecycle) {
+      logger.error("all_models_down", {
+        error: lastError instanceof Error ? lastError.message : String(lastError),
+        attempted,
+      });
+    }
+    await sendCriticalAlert("all_models_down", lastError, {
+      attempted,
+      ...(attempted.length === 1 ? { model: primaryModelName } : {}),
+    });
+  }
+
+  return {
+    ok: false,
+    reason: "failed",
+    error: lastError,
+    attempted,
+    isRetriable: lastWasRetriable,
+  };
 }

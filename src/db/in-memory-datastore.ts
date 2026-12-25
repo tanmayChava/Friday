@@ -11,6 +11,12 @@ import type {
   ScheduledBriefing,
 } from "./schema.js";
 import type { DataStore } from "./datastore.js";
+import {
+  ACTIVE_SESSION_WINDOW_MS,
+  CONTEXT_BRIDGE_WINDOW_MS,
+  BRIEFING_CLAIM_LEASE_MS,
+  tokenizeKeywordQuery,
+} from "./datastore.js";
 import crypto from "crypto";
 
 /**
@@ -50,7 +56,7 @@ export class InMemoryDataStore implements DataStore {
   // ─── Conversations & Messages ──────────────────────────
 
   async getOrCreateConversation(chatId: number): Promise<string> {
-    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const cutoff = new Date(Date.now() - ACTIVE_SESSION_WINDOW_MS).toISOString();
     let latestActiveConv: Conversation | null = null;
 
     for (const conv of this.conversations.values()) {
@@ -69,19 +75,12 @@ export class InMemoryDataStore implements DataStore {
       return latestActiveConv.id;
     }
 
-    // Archive any previous active conversations for this chat to maintain single-active invariant
-    for (const conv of this.conversations.values()) {
-      if (conv.telegram_chat_id === chatId && conv.is_active !== false) {
-        conv.is_active = false;
-      }
-    }
-
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
 
-    // Atomically deactivate older active sessions for this chat
+    // Archive any previous active conversations for this chat to maintain single-active invariant
     for (const conv of this.conversations.values()) {
-      if (conv.telegram_chat_id === chatId && conv.is_active) {
+      if (conv.telegram_chat_id === chatId && conv.is_active !== false) {
         conv.is_active = false;
         conv.updated_at = now;
       }
@@ -152,7 +151,7 @@ export class InMemoryDataStore implements DataStore {
     if (relevant.length < limit && currentConv) {
       const chatId = currentConv.telegram_chat_id;
       const clearedTime = this.lastClearedAt.get(chatId) ?? 0;
-      const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      const sevenDaysAgo = Date.now() - CONTEXT_BRIDGE_WINDOW_MS;
 
       const priorConvs = Array.from(this.conversations.values())
         .filter(
@@ -193,9 +192,7 @@ export class InMemoryDataStore implements DataStore {
 
     this.lastClearedAt.set(chatId, Date.now());
 
-    if (userId) {
-      await this.logActivity(userId, "conversation_cleared", { chat_id: chatId });
-    }
+    await this.logActivity(userId ?? null, "conversation_cleared", { chat_id: chatId });
   }
 
   // ─── Sessions & History Search ─────────────────────────
@@ -258,7 +255,7 @@ export class InMemoryDataStore implements DataStore {
   }
 
   async getActiveSession(chatId: number): Promise<ConversationSession | null> {
-    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const cutoff = new Date(Date.now() - ACTIVE_SESSION_WINDOW_MS).toISOString();
     let latest: Conversation | null = null;
 
     for (const conv of this.conversations.values()) {
@@ -439,16 +436,19 @@ export class InMemoryDataStore implements DataStore {
     cutoffDateIso: string,
     limit = 100
   ): Promise<Array<{ conversation_id: string }>> {
+    if (limit <= 0) return [];
     const cutoffTime = new Date(cutoffDateIso).getTime();
+    const ordered = Array.from(this.messages.values())
+      .filter((msg) => !msg.compacted_at && new Date(msg.created_at).getTime() < cutoffTime)
+      .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+
     const seen = new Set<string>();
     const result: Array<{ conversation_id: string }> = [];
-    for (const msg of this.messages.values()) {
-      if (!msg.compacted_at && new Date(msg.created_at).getTime() < cutoffTime) {
-        if (!seen.has(msg.conversation_id)) {
-          seen.add(msg.conversation_id);
-          result.push({ conversation_id: msg.conversation_id });
-          if (result.length >= limit) break;
-        }
+    for (const msg of ordered) {
+      if (!seen.has(msg.conversation_id)) {
+        seen.add(msg.conversation_id);
+        result.push({ conversation_id: msg.conversation_id });
+        if (result.length >= limit) break;
       }
     }
     return result;
@@ -574,9 +574,16 @@ export class InMemoryDataStore implements DataStore {
     query: string,
     limit: number
   ): Promise<Memory[]> {
-    const q = query.toLowerCase();
+    const trimmed = query.trim();
+    if (!trimmed || limit <= 0) return [];
+    const tokens = tokenizeKeywordQuery(trimmed);
+    const terms = tokens.length > 0 ? tokens : [trimmed.toLowerCase()];
     return Array.from(this.memories.values())
-      .filter((m) => m.user_id === userId && m.is_active && m.content.toLowerCase().includes(q))
+      .filter((m) => {
+        if (m.user_id !== userId || !m.is_active) return false;
+        const lower = m.content.toLowerCase();
+        return terms.some((t) => lower.includes(t));
+      })
       .sort((a, b) => {
         if (b.importance !== a.importance) return b.importance - a.importance;
         return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
@@ -609,12 +616,15 @@ export class InMemoryDataStore implements DataStore {
       .slice(0, limit);
   }
 
-  async deleteMemory(memoryId: string): Promise<void> {
+  async deleteMemory(memoryId: string, userId?: number): Promise<void> {
+    const existing = this.memories.get(memoryId);
+    if (!existing) return;
+    if (userId !== undefined && existing.user_id !== userId) return;
     this.memories.delete(memoryId);
   }
 
   async getMemoryCount(userId?: number): Promise<number> {
-    if (!userId) return this.memories.size;
+    if (userId === undefined) return this.memories.size;
     let count = 0;
     for (const m of this.memories.values()) {
       if (m.user_id === userId && m.is_active) count++;
@@ -748,7 +758,7 @@ export class InMemoryDataStore implements DataStore {
     const now = new Date().toISOString();
     if (existing?.claimed_at) {
       const claimedTime = new Date(existing.claimed_at).getTime();
-      if (Date.now() - claimedTime < 120_000) {
+      if (Date.now() - claimedTime < BRIEFING_CLAIM_LEASE_MS) {
         return false;
       }
     }

@@ -110,8 +110,7 @@ export class InMemoryDispatcher implements NotificationDispatcher {
   }
 }
 
-// ─── Live Briefing Pipeline (Delegated to briefing.service) ───────────────
-export * from "./briefing.service.js";
+// ─── Live Briefing Pipeline (Narrow import from briefing.service) ──────────
 import { fetchBriefingSnapshot } from "./briefing.service.js";
 
 // ─── Deep Module: ProactiveScheduler ─────────────────────────────────────────

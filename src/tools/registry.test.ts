@@ -198,9 +198,32 @@ describe("Tool Registry - Scoping & Injection", () => {
 
     expect(res.success).toBe(true);
     expect(res.new_briefing_time).toBe("07:45");
+    expect(res).toHaveProperty("cron_rescheduled");
+    expect(res).toHaveProperty("timezone");
+    expect(res).toHaveProperty("message");
 
     const profile = await store.getUserProfile(testUserId);
     expect(profile?.briefing_time).toBe("07:45");
+  });
+
+  it("returns identical shape from search_conversation_history in createSimplifiedTools", async () => {
+    const convId = await store.getOrCreateConversation(testChatId);
+    await store.saveMessage(convId, "user", "Let's finalize the API design contract");
+    await store.updateSessionTitle(convId, "API Design");
+
+    const fullTools = createTools({ chatId: testChatId, userId: testUserId, store });
+    const simplifiedTools = createSimplifiedTools({ chatId: testChatId, userId: testUserId, store });
+
+    const fullRes = await fullTools.search_conversation_history.execute(
+      { query: "API design", limit: 5 },
+      { toolCallId: "full_sch", messages: [] }
+    );
+    const simpleRes = await simplifiedTools.search_conversation_history.execute(
+      { query: "API design" },
+      { toolCallId: "simple_sch", messages: [] }
+    );
+
+    expect(simpleRes).toEqual(fullRes);
   });
 
   it("can be imported in production mode without calling env() before validateEnv()", async () => {

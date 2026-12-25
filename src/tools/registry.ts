@@ -20,7 +20,7 @@ import { escapeHtml } from "../utils/sanitize.js";
 // ─── Shared Schemas ──────────────────────────────────────────────────────────
 
 export const webSearchStandardParams = z.object({
-  query: z.string().describe("The search query to look up"),
+  query: z.string().min(1).describe("The search query to look up"),
   topic: z
     .enum(["general", "news"])
     .optional()
@@ -29,12 +29,18 @@ export const webSearchStandardParams = z.object({
     ),
   days: z
     .number()
+    .int()
+    .min(1)
+    .max(365)
     .optional()
     .describe(
       "Days back to search. Set to 1 for today's current news to ensure results are strictly from the last 24 hours."
     ),
   max_results: z
     .number()
+    .int()
+    .min(1)
+    .max(20)
     .optional()
     .describe("Maximum number of results to return (defaults to 5)"),
 });
@@ -48,6 +54,7 @@ export const webSearchSimplifiedParams = z.object({
 export const storeMemoryStandardParams = z.object({
   content: z
     .string()
+    .min(1)
     .describe("The fact or information to remember, written as a clear statement"),
   tags: z
     .array(z.string())
@@ -56,6 +63,7 @@ export const storeMemoryStandardParams = z.object({
     .describe("Optional tags to categorize this memory (e.g. ['health', 'work', 'preference'])"),
   importance: z
     .number()
+    .int()
     .min(1)
     .max(5)
     .optional()
@@ -70,9 +78,12 @@ export const storeMemorySimplifiedParams = z.object({
 });
 
 export const recallMemoryStandardParams = z.object({
-  query: z.string().describe("What you want to look up or remember about the user"),
+  query: z.string().min(1).describe("What you want to look up or remember about the user"),
   limit: z
     .number()
+    .int()
+    .min(1)
+    .max(20)
     .optional()
     .default(5)
     .describe("Maximum number of memories to retrieve"),
@@ -83,9 +94,10 @@ export const recallMemorySimplifiedParams = z.object({
 });
 
 export const createReminderStandardParams = z.object({
-  message: z.string().describe("The reminder message to send the user"),
+  message: z.string().min(1).describe("The reminder message to send the user"),
   trigger_at: z
     .string()
+    .min(1)
     .describe(
       "ISO 8601 datetime string for when to send the reminder (e.g. 2025-06-01T09:00:00+05:30)"
     ),
@@ -110,16 +122,17 @@ export const createReminderSimplifiedParams = z.object({
 export const setBriefingTimeParams = z.object({
   time: z
     .string()
+    .min(1)
     .describe("The time in 24-hour HH:MM or 12-hour format (e.g. '08:30', '8:30am', '7pm')"),
 });
 
 export const cancelReminderParams = z.object({
-  reminder_id: z.string().describe("The UUID or ID of the reminder to cancel"),
+  reminder_id: z.string().min(1).describe("The UUID or ID of the reminder to cancel"),
 });
 
 export const snoozeReminderStandardParams = z.object({
-  reminder_id: z.string().describe("The UUID or ID of the reminder to snooze"),
-  minutes: z.number().positive().describe("Number of minutes to delay the reminder"),
+  reminder_id: z.string().min(1).describe("The UUID or ID of the reminder to snooze"),
+  minutes: z.number().int().positive().describe("Number of minutes to delay the reminder"),
 });
 
 export const snoozeReminderSimplifiedParams = z.object({
@@ -128,9 +141,12 @@ export const snoozeReminderSimplifiedParams = z.object({
 });
 
 export const searchHistoryStandardParams = z.object({
-  query: z.string().describe("The topic, question, or keyword to look up in past conversations"),
+  query: z.string().min(1).describe("The topic, question, or keyword to look up in past conversations"),
   limit: z
     .number()
+    .int()
+    .min(1)
+    .max(20)
     .optional()
     .default(5)
     .describe("Maximum number of historical excerpts to retrieve"),
@@ -441,7 +457,7 @@ export function createSimplifiedTools(context?: ToolContext) {
     create_reminder: tool({
       description: "Create a reminder with message and ISO trigger datetime.",
       parameters: createReminderSimplifiedParams,
-      execute: async ({ message, trigger_at, is_recurring, cron_expression }) => {
+      execute: async ({ message, trigger_at, is_recurring, cron_expression }, execOptions) => {
         return tools.create_reminder.execute(
           {
             message,
@@ -449,7 +465,7 @@ export function createSimplifiedTools(context?: ToolContext) {
             is_recurring: Boolean(is_recurring || cron_expression),
             cron_expression,
           },
-          { toolCallId: "sim_cr", messages: [] }
+          execOptions
         );
       },
     }),
@@ -458,76 +474,49 @@ export function createSimplifiedTools(context?: ToolContext) {
     snooze_reminder: tool({
       description: "Delay a reminder by minutes.",
       parameters: snoozeReminderSimplifiedParams,
-      execute: async ({ reminder_id, minutes }) => {
-        return tools.snooze_reminder.execute(
-          { reminder_id, minutes },
-          { toolCallId: "sim_sr", messages: [] }
-        );
+      execute: async ({ reminder_id, minutes }, execOptions) => {
+        return tools.snooze_reminder.execute({ reminder_id, minutes }, execOptions);
       },
     }),
     web_search: tool({
       description: "Search web for current news or facts.",
       parameters: webSearchSimplifiedParams,
-      execute: async ({ query, topic, days }) => {
+      execute: async ({ query, topic, days }, execOptions) => {
         return tools.web_search.execute(
           { query, topic: topic ?? "general", days, max_results: 5 },
-          { toolCallId: "sim_ws", messages: [] }
+          execOptions
         );
       },
     }),
     store_memory: tool({
       description: "Save a fact about the user.",
       parameters: storeMemorySimplifiedParams,
-      execute: async ({ content, tags, importance }) => {
+      execute: async ({ content, tags, importance }, execOptions) => {
         return tools.store_memory.execute(
-          { content, tags: tags ?? [], importance: Math.min(5, Math.max(1, importance ?? 3)) },
-          { toolCallId: "sim_sm", messages: [] }
+          { content, tags: tags ?? [], importance: Math.min(5, Math.max(1, Math.round(importance ?? 3))) },
+          execOptions
         );
       },
     }),
     recall_memory: tool({
       description: "Retrieve stored memories about user.",
       parameters: recallMemorySimplifiedParams,
-      execute: async ({ query }) => {
-        const res = await tools.recall_memory.execute(
-          { query, limit: 5 },
-          { toolCallId: "sim_rm", messages: [] }
-        );
-        return {
-          found: res.found,
-          memories: res.memories.map((m: any) => ({
-            content: m.content,
-            source: m.source ?? "user",
-            tags: m.tags,
-            importance: m.importance,
-            date: m.date,
-          })),
-        };
+      execute: async ({ query }, execOptions) => {
+        return tools.recall_memory.execute({ query, limit: 5 }, execOptions);
       },
     }),
     set_briefing_time: tool({
       description: "Set daily briefing time (HH:MM).",
       parameters: setBriefingTimeParams,
-      execute: async ({ time }) => {
-        const res = await tools.set_briefing_time.execute(
-          { time },
-          { toolCallId: "sim_sbt", messages: [] }
-        );
-        return { success: true, new_briefing_time: res.new_briefing_time };
+      execute: async ({ time }, execOptions) => {
+        return tools.set_briefing_time.execute({ time }, execOptions);
       },
     }),
     search_conversation_history: tool({
       description: "Search prior chat history.",
       parameters: searchHistorySimplifiedParams,
-      execute: async ({ query }) => {
-        const res = await tools.search_conversation_history.execute(
-          { query, limit: 5 },
-          { toolCallId: "sim_sch", messages: [] }
-        );
-        return {
-          found: res.found,
-          matches: (res.matches ?? []).map((r: any) => ({ role: r.role, content: r.content })),
-        };
+      execute: async ({ query }, execOptions) => {
+        return tools.search_conversation_history.execute({ query, limit: 5 }, execOptions);
       },
     }),
   };

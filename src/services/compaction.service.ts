@@ -1,10 +1,9 @@
 import { z } from "zod";
 import { getDataStore } from "../db/datastore-provider.js";
 import { rememberAction } from "../actions/actions.js";
-import { getModel, getFallbackChain, isRetriableModelError } from "./model.service.js";
+import { runWithModelFailover } from "./model.service.js";
 import { generateText } from "ai";
 import type { DataStore } from "../db/datastore.js";
-import { checkAndIncrementUsage } from "./cost-tracker.service.js";
 import { env } from "../config/env.js";
 
 /**
@@ -353,29 +352,18 @@ export async function extractFacts(
   facts: Array<{ content: string; importance: number; tags: string[] }>;
   abortedDueToQuota?: boolean;
 }> {
-  const usageCheck = await checkAndIncrementUsage("llm", { reserve: COMPACTION_LLM_RESERVE });
-  if (!usageCheck.allowed) {
-    console.warn("[compaction] Fact extraction aborted: LLM usage reserve reached to preserve chat quota.");
-    return { success: false, facts: [], abortedDueToQuota: true };
-  }
-
   const conversationText = messages
     .map((m) => `[${m.role}] ${m.content}`)
     .join("\n");
 
-  const models = [getModel(), ...getFallbackChain().map((f) => f.model)];
-  let lastErr: unknown;
-
-  for (const model of models) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("Fact extraction timed out")), EXTRACTION_TIMEOUT_MS);
-    try {
+  const outcome = await runWithModelFailover(
+    async (model, { abortSignal }) => {
       const result = await generateText({
         model,
         system: EXTRACTION_PROMPT,
         messages: [{ role: "user", content: conversationText }],
         maxSteps: 1,
-        abortSignal: controller.signal,
+        abortSignal,
       });
 
       const cleaned = cleanJsonText(result.text);
@@ -384,27 +372,30 @@ export async function extractFacts(
         parsed = JSON.parse(cleaned);
       } catch {
         console.error("[compaction] Fact extraction returned invalid JSON text:", cleaned);
-        return { success: false, facts: [] };
+        return { success: false as const, facts: [] };
       }
 
       const parseResult = FactExtractionResponseSchema.safeParse(parsed);
       if (!parseResult.success) {
         console.error("[compaction] Fact extraction schema validation failed:", parseResult.error.format());
-        return { success: false, facts: [] };
+        return { success: false as const, facts: [] };
       }
 
-      return { success: true, facts: parseResult.data };
-    } catch (err) {
-      lastErr = err;
-      if (isRetriableModelError(err)) {
-        continue;
-      }
-      break;
-    } finally {
-      clearTimeout(timer);
+      return { success: true as const, facts: parseResult.data };
+    },
+    {
+      timeoutMs: EXTRACTION_TIMEOUT_MS,
+      quotaReserve: COMPACTION_LLM_RESERVE,
     }
-  }
+  );
 
-  console.error("[compaction] Fact extraction failed:", lastErr);
+  if (outcome.ok) {
+    return outcome.value;
+  }
+  if (outcome.reason === "quota_exceeded") {
+    console.warn("[compaction] Fact extraction aborted: LLM usage reserve reached to preserve chat quota.");
+    return { success: false, facts: [], abortedDueToQuota: true };
+  }
+  console.error("[compaction] Fact extraction failed:", outcome.error);
   return { success: false, facts: [] };
 }
